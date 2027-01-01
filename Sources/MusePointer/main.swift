@@ -139,10 +139,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     var shortcut: EventHotKeyRef?
-    let device = NSMenuItem()
-    let power = NSMenuItem()
-    let signal = NSMenuItem()
-    let notice = NSMenuItem()
+    // Info lines start empty; a bare NSMenuItem() would show "NSMenuItem" as its title.
+    let device = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    let power = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    let signal = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    let notice = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     let toggleItem = NSMenuItem()
     let clicksItem = NSMenuItem()
     let testWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 200),
@@ -274,7 +275,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func menuWillOpen(_ menu: NSMenu) { inMenu = true }
+    func menuWillOpen(_ menu: NSMenu) {
+        inMenu = true
+        for info in [device, power, signal, notice] { info.isHidden = info.title.isEmpty }
+    }
     func menuDidClose(_ menu: NSMenu) {
         inMenu = false
         heldUntil = uptime()
