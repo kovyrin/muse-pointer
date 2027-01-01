@@ -330,6 +330,14 @@ pub fn App.test_click(mut a: App, sender: Obj) needs { Rt, Cocoa } {
     set_text(sender, "Test click · ${a.test_count}")
 }
 
+/// Hides the info lines that have no text yet.
+pub fn App.menu_will_open(mut a: App) needs { Cocoa } {
+    a.in_menu = true
+    for info in [a.device, a.power, a.signal, a.notice] {
+        Cocoa.set_hidden(info, Cocoa.length(Cocoa.title(info)) == 0)
+    }
+}
+
 pub fn App.toggle(mut a: App) needs { Rt, Cocoa } {
     a.disarm()
     if !a.engines.is_empty() { a.engines[0].toggle_pause(a.stream, uptime()) }
@@ -347,10 +355,10 @@ pub fn App.clicks_only(mut a: App) needs { Rt, Cocoa } {
 
 // Setup
 
+/// An info line. It starts with an empty title; a bare `NSMenuItem` would show "NSMenuItem".
 priv fn info_item(menu: Obj) -> Obj needs { Rt, Cocoa } {
-    let item = Cocoa.new(cls("NSMenuItem"))
+    let item = Cocoa.add_item_titled(menu, ns(""), 0, ns(""))
     Cocoa.set_enabled(item, false)
-    Cocoa.add_item(menu, item)
     item
 }
 

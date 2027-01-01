@@ -167,7 +167,7 @@ pub fn on_quit(this: u64, cmd: u64, sender: u64) {
 
 @c_fn("muse_pointer_menu_will_open")
 pub fn on_menu_will_open(this: u64, cmd: u64, menu: u64) {
-    provide { Rt } { with_app(this) { a => a.in_menu = true } }
+    provide { Rt, Cocoa } { with_app(this) { a => a.menu_will_open() } }
 }
 
 @c_fn("muse_pointer_menu_did_close")

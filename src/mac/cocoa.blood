@@ -119,6 +119,7 @@ pub extern service Cocoa {
     @objc("addItemWithTitle:action:keyEquivalent:") fn add_item_titled(m: Obj, title: Obj, action: u64, key: Obj) -> Obj
     @objc("separatorItem") fn separator_item(c: Cls) -> Obj
     @objc("setEnabled:") fn set_enabled(o: Obj, v: bool)
+    @objc("setHidden:") fn set_hidden(o: Obj, v: bool)
     @objc("setTarget:") fn set_target(o: Obj, t: Obj)
     @objc("setAction:") fn set_action(o: Obj, s: Sel)
     // Input state
