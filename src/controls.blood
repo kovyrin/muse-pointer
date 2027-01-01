@@ -1,0 +1,88 @@
+/// The gates between engine frames and real input: when a frame may click, and how a scroll speed
+/// becomes whole-pixel wheel steps.
+namespace muse_pointer
+
+@derive(Copy)
+pub struct Bounds { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+/// Whether `p` lies inside, with `CGRect.contains` semantics: the far edges are outside.
+pub fn Bounds.contains(b: Bounds, p: Point) -> bool {
+    p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height
+}
+
+/// Decides when a frame may send a real click. Off until armed; any stale or paused frame disarms it.
+@derive(Copy)
+pub struct ClickGate {
+    priv enabled_at: Option<f64>
+    priv seen: u64
+    priv last_click: f64
+}
+
+pub fn ClickGate.new() -> ClickGate { ClickGate { enabled_at: .None, seen: 0, last_click: std.f64.NEG_INFINITY } }
+
+pub fn ClickGate.live(g: ClickGate) -> bool { g.enabled_at is .Some }
+
+pub fn ClickGate.arm(mut g: ClickGate, now: f64, count: u64) {
+    g.enabled_at = .Some(now)
+    g.seen = count
+}
+
+pub fn ClickGate.stop(mut g: ClickGate) { g.enabled_at = .None }
+
+priv fn within(x: f64, lo: f64, hi: f64) -> bool { lo <= x && x <= hi }
+
+pub fn ClickGate.accept(mut g: ClickGate, frame: Frame, now: f64, bounds: Bounds) -> Option<Point> {
+    let .Some(enabled_at) = g.enabled_at else { return .None }
+    if frame.paused || frame.xy is .None || !within(now - frame.sent, 0.0, 0.2) || frame.count < g.seen {
+        g.stop()
+        return .None
+    }
+    if frame.count <= g.seen { return .None }
+    g.seen = frame.count
+    // Only a new wink, seen within 120 ms, at least 0.6 s after arming and 0.8 s after the last click.
+    if frame.scroll is .Some || !frame.status.is_empty() { return .None }
+    let .Some(ring) = frame.ring else { return .None }
+    let .Some(age) = frame.age else { return .None }
+    let .Some(onset_age) = frame.onset_age else { return .None }
+    if !within(age, 0.0, 0.12) || !within(onset_age, 0.0, 0.8) { return .None }
+    if !(frame.sent - onset_age >= enabled_at + 0.6 && now - g.last_click >= 0.8) { return .None }
+    if !bounds.contains(ring) { return .None }
+    g.last_click = now
+    .Some(ring)
+}
+
+pub fn ClickGate.can_scroll(g: ClickGate, frame: Frame, now: f64) -> bool {
+    let .Some(enabled_at) = g.enabled_at else { return false }
+    !frame.paused && frame.status.is_empty() && frame.ring is .None && frame.sent >= enabled_at + 0.6
+        && within(now - frame.sent, 0.0, 0.2)
+}
+
+/// Turns a scroll speed into whole-pixel wheel steps, carrying the remainder between frames.
+@derive(Copy)
+pub struct VerticalWheel {
+    priv last: Option<f64>
+    priv fraction: f64
+}
+
+pub fn VerticalWheel.new() -> VerticalWheel { VerticalWheel { last: .None, fraction: 0.0 } }
+
+pub fn VerticalWheel.pixels(mut v: VerticalWheel, frame: Frame, now: f64, bounds: Bounds) -> Option<(Point, i32)> {
+    let rate = frame.scroll ?? std.f64.NAN
+    if !std.f64.is_finite(rate) || frame.xy is .None {
+        v.last = .None
+        v.fraction = 0.0
+        return .None
+    }
+    let point = frame.xy ?? Point { x: 0.0, y: 0.0 }
+    let elapsed = now - (v.last ?? now)
+    v.last = .Some(now)
+    if rate == 0.0 || !(elapsed > 0.0) || elapsed > 0.1 || !bounds.contains(point) {
+        v.fraction = 0.0
+        return .None
+    }
+    if rate * v.fraction < 0.0 { v.fraction = 0.0 }
+    v.fraction += fmax(-1050.0, fmin(1050.0, rate)) * elapsed
+    let pixels = std.f64.trunc(v.fraction)
+    v.fraction -= pixels
+    if pixels == 0.0 { .None } else { .Some((point, pixels.to_i32())) }
+}

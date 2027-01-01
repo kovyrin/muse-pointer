@@ -1,0 +1,312 @@
+/// Muse 2 Bluetooth protocol: characteristic UUIDs, commands and packet layouts, plus the recent
+/// stream of packets the pointer reads.
+namespace muse_pointer
+
+pub const CONTROL_UUID: str = "273E0001-4C4D-454D-96BE-F03BAC821358"
+pub const TELEMETRY_UUID: str = "273E000B-4C4D-454D-96BE-F03BAC821358"
+pub const GYROSCOPE_UUID: str = "273E0009-4C4D-454D-96BE-F03BAC821358"
+pub const ACCELEROMETER_UUID: str = "273E000A-4C4D-454D-96BE-F03BAC821358"
+
+/// TP9 (left ear), AF7 (left forehead), AF8 (right forehead), TP10 (right ear).
+pub fn eeg_uuids() -> Vec<str> {
+    [
+        "273E0003-4C4D-454D-96BE-F03BAC821358",
+        "273E0004-4C4D-454D-96BE-F03BAC821358",
+        "273E0005-4C4D-454D-96BE-F03BAC821358",
+        "273E0006-4C4D-454D-96BE-F03BAC821358",
+    ]
+}
+
+pub fn channel_name(c: u64) -> str {
+    match c {
+        0 => "TP9"
+        1 => "AF7"
+        2 => "AF8"
+        _ => "TP10"
+    }
+}
+
+pub const MOTION_RATE: f64 = 52.0
+pub const EEG_RATE: f64 = 256.0
+/// g per count.
+pub const ACCELEROMETER_SCALE: f64 = 0.0000610352
+/// Degrees per second per count.
+pub const GYROSCOPE_SCALE: f64 = 0.0074768
+
+/// Control commands are ASCII with a trailing newline, prefixed by their length.
+pub fn command(text: str) -> Vec<u8> {
+    let body = std.bytes.of_str(text)
+    body.push('\n')
+    let out: Vec<u8> = [body.len().to_u8()]
+    for b in body { out.push(b) }
+    out
+}
+
+/// Euclidean remainder on packet counters.
+pub fn modulo(a: i64, n: i64) -> i64 { ((a % n) + n) % n }
+
+/// Four values, one per EEG channel; NaN marks a missing channel.
+@derive(Copy)
+pub struct V4 { pub a: f64, pub b: f64, pub c: f64, pub d: f64 }
+
+pub fn V4.at(v: V4, i: u64) -> f64 {
+    match i {
+        0 => v.a
+        1 => v.b
+        2 => v.c
+        _ => v.d
+    }
+}
+
+pub fn V4.with(v: V4, i: u64, x: f64) -> V4 {
+    match i {
+        0 => V4 { a: x, ..v }
+        1 => V4 { b: x, ..v }
+        2 => V4 { c: x, ..v }
+        _ => V4 { d: x, ..v }
+    }
+}
+
+pub fn V4.nan() -> V4 { V4 { a: std.f64.NAN, b: std.f64.NAN, c: std.f64.NAN, d: std.f64.NAN } }
+
+/// An EEG packet: a counter and twelve samples in microvolts.
+pub struct EegPacket { pub counter: i64, pub values: Vec<f64> }
+
+/// Twelve 12-bit samples after a 16-bit counter, converted to microvolts.
+pub fn unpack_eeg(p: [u8]) -> Option<EegPacket> {
+    if p.len() != 20 { return .None }
+    let values: Vec<f64> = Vec.with_capacity(12)
+    for i in 0..6 {
+        let a = p[2 + 3 * i].to_i64()
+        let b = p[3 + 3 * i].to_i64()
+        let c = p[4 + 3 * i].to_i64()
+        values.push((((a << 4) | (b >> 4)).to_f64() - 2048.0) * (125.0 / 256.0))
+        values.push(((((b & 15) << 8) | c).to_f64() - 2048.0) * (125.0 / 256.0))
+    }
+    .Some(EegPacket { counter: (p[0].to_i64() << 8) | p[1].to_i64(), values })
+}
+
+/// One XYZ motion sample.
+@derive(Copy)
+pub struct V3 { pub x: f64, pub y: f64, pub z: f64 }
+
+/// Three XYZ samples of signed 16-bit values after a 16-bit counter.
+pub fn unpack_motion(p: [u8], scale: f64) -> Option<(i64, Vec<V3>)> {
+    if p.len() != 20 { return .None }
+    let rows: Vec<V3> = Vec.with_capacity(3)
+    for r in 0..3 {
+        rows.push(V3 {
+            x: motion_value(p, 3 * r, scale),
+            y: motion_value(p, 3 * r + 1, scale),
+            z: motion_value(p, 3 * r + 2, scale),
+        })
+    }
+    .Some(((p[0].to_i64() << 8) | p[1].to_i64(), rows))
+}
+
+priv fn motion_value(p: [u8], i: u64, scale: f64) -> f64 {
+    let raw = (p[2 + 2 * i].to_i64() << 8) | p[3 + 2 * i].to_i64()
+    let signed = if raw >= 32768 { raw - 65536 } else { raw }
+    signed.to_f64() * scale
+}
+
+/// The second 16-bit word of a telemetry packet gives the charge.
+pub fn battery_percent(p: [u8]) -> Option<f64> {
+    if p.len() != 10 && p.len() != 20 { return .None }
+    let percent = ((p[2].to_i64() << 8) | p[3].to_i64()).to_f64() / 512.0
+    if percent <= 100.0 { .Some(percent) } else { .None }
+}
+
+/// Twelve samples from all four channels with the same packet counter.
+pub struct Chunk {
+    /// NaN for a missing channel.
+    pub samples: Vec<V4>
+    pub counter: i64
+    pub arrival: f64
+}
+
+/// Packets of one counter waiting for the other channels. An empty `Vec` is a missing channel.
+priv struct Pending { index: i64, channels: Vec<Vec<f64>>, count: u64 }
+
+/// Joins the four channel packets by counter. Missing channels stay NaN.
+pub struct PacketAssembler {
+    priv pending: Vec<Pending>
+    priv highest: Option<i64>
+    priv last_emitted: Option<i64>
+    priv last_arrival: f64
+}
+
+pub fn PacketAssembler.new() -> PacketAssembler {
+    PacketAssembler { pending: [], highest: .None, last_emitted: .None, last_arrival: 0.0 }
+}
+
+pub fn PacketAssembler.feed(mut s: PacketAssembler, channel: i64, payload: [u8], arrival: f64) -> Vec<Chunk> {
+    if channel < 0 || channel > 3 { return [] }
+    let .Some(packet) = unpack_eeg(payload) else { return [] }
+    let counter = packet.counter
+    let index: i64 = match s.highest {
+        .Some(highest) => {
+            let i = highest + modulo(counter - modulo(highest, 65536) + 32768, 65536) - 32768
+            s.highest = .Some(if i > highest { i } else { highest })
+            i
+        }
+        .None => {
+            s.highest = .Some(counter)
+            counter
+        }
+    }
+    if s.last_emitted is .Some(last) {
+        if index <= last { return [] }
+    }
+    let c = channel.to_u64()
+    let found: Option<u64> = .None
+    for i in 0..s.pending.len() {
+        if s.pending[i].index == index { found = .Some(i) }
+    }
+    match found {
+        .Some(i) => {
+            if !s.pending[i].channels[c].is_empty() { return [] }
+            s.pending[i].channels[c] = packet.values.clone()
+            s.pending[i].count += 1
+        }
+        .None => {
+            let channels: Vec<Vec<f64>> = [[], [], [], []]
+            channels[c] = packet.values.clone()
+            s.pending.push(Pending { index, channels, count: 1 })
+        }
+    }
+    s.last_arrival = arrival
+    s.drain(false)
+}
+
+pub fn PacketAssembler.drain(mut s: PacketAssembler, last: bool) -> Vec<Chunk> {
+    let chunks: Vec<Chunk> = []
+    loop {
+        if s.pending.is_empty() { break }
+        let at: u64 = 0
+        for i in 1..s.pending.len() {
+            if s.pending[i].index < s.pending[at].index { at = i }
+        }
+        let index = s.pending[at].index
+        let highest = s.highest ?? index
+        if !last && s.pending[at].count != 4 && highest - index < 8 { break }
+        let samples = Vec.filled(12, V4.nan())
+        for ch in 0..4 {
+            let values = s.pending[at].channels[ch].clone()
+            if values.is_empty() { continue }
+            for i in 0..12 { samples[i] = samples[i].with(ch, values[i]) }
+        }
+        chunks.push(Chunk { samples, counter: modulo(index, 65536), arrival: s.last_arrival })
+        s.last_emitted = .Some(index)
+        let _ = s.pending.try_remove(at)
+    }
+    chunks
+}
+
+@derive(Copy, Eq)
+pub enum StreamState { Connect, Stream, Retry }
+
+pub struct MotionPacket {
+    pub arrival: f64
+    pub counter: i64
+    pub rows: Vec<V3>
+}
+
+@derive(Copy)
+priv struct Battery { percent: f64, time: f64, attempt: u64 }
+
+/// The recent Muse data the pointer reads. One connection attempt at a time.
+pub struct MuseStream {
+    pub chunks: Vec<Chunk>
+    pub total_samples: u64
+    pub last_arrival: f64
+    pub accelerometer: Vec<MotionPacket>
+    pub gyroscope: Vec<MotionPacket>
+    pub connection_attempts: u64
+    pub state: StreamState
+    pub error: str
+    priv battery: Option<Battery>
+    priv assembler: PacketAssembler
+}
+
+pub fn MuseStream.new() -> MuseStream {
+    MuseStream {
+        chunks: [],
+        total_samples: 0,
+        last_arrival: 0.0,
+        accelerometer: [],
+        gyroscope: [],
+        connection_attempts: 0,
+        state: StreamState.Connect,
+        error: "",
+        battery: .None,
+        assembler: PacketAssembler.new(),
+    }
+}
+
+/// Clear the buffers for a new Bluetooth connection.
+pub fn MuseStream.begin_connection(mut s: MuseStream) {
+    s.assembler = PacketAssembler.new()
+    s.chunks.clear()
+    s.accelerometer.clear()
+    s.gyroscope.clear()
+    s.last_arrival = 0.0
+    s.connection_attempts += 1
+    s.state = StreamState.Connect
+}
+
+/// Flush the packets still waiting for other channels when a connection ends.
+pub fn MuseStream.end_connection(mut s: MuseStream, error: str) {
+    let rest = s.assembler.drain(true)
+    for chunk in move rest { s.append(move chunk) }
+    s.error = error.clone()
+    s.state = StreamState.Retry
+}
+
+pub fn MuseStream.eeg(mut s: MuseStream, channel: i64, payload: [u8], arrival: f64) {
+    let chunks = s.assembler.feed(channel, payload, arrival)
+    for chunk in move chunks { s.append(move chunk) }
+}
+
+pub fn MuseStream.accel(mut s: MuseStream, payload: [u8], arrival: f64) {
+    let .Some((counter, rows)) = unpack_motion(payload, ACCELEROMETER_SCALE) else { return }
+    push_motion(mut s.accelerometer, MotionPacket { arrival, counter, rows })
+}
+
+pub fn MuseStream.gyro(mut s: MuseStream, payload: [u8], arrival: f64) {
+    let .Some((counter, rows)) = unpack_motion(payload, GYROSCOPE_SCALE) else { return }
+    push_motion(mut s.gyroscope, MotionPacket { arrival, counter, rows })
+}
+
+pub fn MuseStream.telemetry(mut s: MuseStream, payload: [u8], arrival: f64) {
+    if battery_percent(payload) is .Some(percent) {
+        s.battery = .Some(Battery { percent, time: arrival, attempt: s.connection_attempts })
+    }
+}
+
+/// The charge from the current connection, if reported in the last 15 seconds.
+pub fn MuseStream.charge(s: MuseStream, now: f64) -> Option<f64> {
+    let .Some(b) = s.battery else { return .None }
+    if s.state != StreamState.Stream || b.attempt != s.connection_attempts || now - b.time >= 15.0 { return .None }
+    .Some(b.percent)
+}
+
+priv fn push_motion(mut list: Vec<MotionPacket>, move packet: MotionPacket) {
+    list.push(move packet)
+    if list.len() > 80 { drop_front(mut list, list.len() - 80) }
+}
+
+/// Removes the first `n` elements.
+pub fn drop_front<T>(mut list: Vec<T>, n: u64) {
+    if n == 0 { return }
+    list.reverse()
+    list.truncate(list.len() - n)
+    list.reverse()
+}
+
+priv fn MuseStream.append(mut s: MuseStream, move chunk: Chunk) {
+    s.last_arrival = chunk.arrival
+    s.chunks.push(move chunk)
+    if s.chunks.len() > 128 { drop_front(mut s.chunks, s.chunks.len() - 128) }
+    s.total_samples += 12
+}

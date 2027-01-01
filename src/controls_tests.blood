@@ -1,0 +1,79 @@
+namespace muse_pointer
+
+priv const SCREEN: Bounds = Bounds { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+
+/// A frame right after a wink at `onset`, with the click position at (100, 200).
+priv fn wink_frame(count: u64, sent: f64, onset: f64) -> Frame {
+    let f = Frame.new(count, false, sent)
+    f.xy = .Some(Point { x: 110.0, y: 210.0 })
+    f.ring = .Some(Point { x: 100.0, y: 200.0 })
+    f.age = .Some(0.02)
+    f.onset_age = .Some(sent - onset)
+    f
+}
+
+priv fn clicked_at(p: Option<Point>, x: f64, y: f64) -> bool {
+    match p {
+        .Some(q) => q.x == x && q.y == y
+        .None => false
+    }
+}
+
+test "clicks only when armed" {
+    let gate = ClickGate.new()
+    assert gate.accept(wink_frame(1, 10.0, 9.7), 10.0, SCREEN) is .None
+    gate.arm(10.0, 1)
+    assert clicked_at(gate.accept(wink_frame(2, 11.0, 10.7), 11.0, SCREEN), 100.0, 200.0)
+    // The same wink in the next frame does not click again.
+    assert gate.accept(wink_frame(2, 11.02, 10.7), 11.02, SCREEN) is .None
+}
+
+test "ignores a wink that started before arming" {
+    let gate = ClickGate.new()
+    gate.arm(10.0, 0)
+    // The pulse began 0.5 s after arming, inside the 0.6 s guard.
+    assert gate.accept(wink_frame(1, 10.75, 10.5), 10.75, SCREEN) is .None
+    assert gate.live()
+}
+
+test "spaces clicks by at least 0.8 seconds" {
+    let gate = ClickGate.new()
+    gate.arm(0.0, 0)
+    assert gate.accept(wink_frame(1, 5.0, 4.7), 5.0, SCREEN) is .Some
+    assert gate.accept(wink_frame(2, 5.7, 5.4), 5.7, SCREEN) is .None
+    assert gate.accept(wink_frame(3, 6.6, 6.3), 6.6, SCREEN) is .Some
+}
+
+test "stale or paused frames disarm" {
+    let gate = ClickGate.new()
+    gate.arm(0.0, 0)
+    assert gate.accept(wink_frame(1, 5.0, 4.7), 5.3, SCREEN) is .None
+    assert !gate.live()
+
+    gate.arm(0.0, 0)
+    let paused = wink_frame(1, 5.0, 4.7)
+    paused.paused = true
+    assert gate.accept(paused, 5.0, SCREEN) is .None
+    assert !gate.live()
+}
+
+priv fn wheel_step(p: Option<(Point, i32)>) -> Option<i32> {
+    match p {
+        .Some((_, n)) => .Some(n)
+        .None => .None
+    }
+}
+
+test "wheel carries fractional pixels" {
+    let wheel = VerticalWheel.new()
+    let frame = Frame.new(0, false, 0.0)
+    frame.xy = .Some(Point { x: 50.0, y: 50.0 })
+    frame.scroll = .Some(30.0)
+    assert wheel.pixels(frame, 1.00, SCREEN) is .None
+    // 30 px/s for 20 ms is 0.6 px: nothing yet, then a whole pixel on the next frame.
+    assert wheel.pixels(frame, 1.02, SCREEN) is .None
+    assert wheel_step(wheel.pixels(frame, 1.04, SCREEN)) == .Some(1i32)
+    frame.scroll = .Some(-5000.0)
+    // Reversing clears the remainder; the speed is capped at 1050 px/s.
+    assert wheel_step(wheel.pixels(frame, 1.06, SCREEN)) == .Some(-21i32)
+}

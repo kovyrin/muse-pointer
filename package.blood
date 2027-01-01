@@ -1,0 +1,15 @@
+/// Muse Pointer: a hands-free Mac pointer for the Muse 2 headband.
+Package {
+    name: "muse_pointer"
+    version: "0.1.0"
+    entry: "muse_pointer.main"
+    src: "src"
+    test_caps: [.Fs]
+    ffi: Ffi {
+        // The Objective-C classes and selectors, C functions and `@c_fn` callbacks in `src/mac/`.
+        symbols: ["*"]
+        macos: Link {
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreBluetooth", "Foundation", "IOKit"]
+        }
+    }
+}

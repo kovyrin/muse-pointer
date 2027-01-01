@@ -1,0 +1,262 @@
+/// The Apple frameworks the app calls, declared with Blood's `extern service` and `@objc`
+/// bindings: the Objective-C runtime, AppKit, Carbon's hot keys, CoreGraphics events,
+/// CoreBluetooth and IOKit power sources.
+namespace muse_pointer
+
+/// An Objective-C object or CoreFoundation reference. The app keeps its long-lived objects for
+/// the whole process, so these handles do no reference counting of their own.
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) pub struct Cls { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) pub struct Sel { priv raw: u64 }
+
+pub fn Obj.from(raw: u64) -> Obj { Obj { raw } }
+pub fn Obj.addr(o: Obj) -> u64 { o.raw }
+pub fn Obj.same(a: Obj, b: Obj) -> bool { a.raw == b.raw }
+
+/// `CGRect` and `NSRect`.
+@derive(Copy)
+@repr(C) pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+/// `CGPoint`, `NSPoint` and `NSSize`.
+@derive(Copy)
+@repr(C) pub struct Pt { pub x: f64, pub y: f64 }
+@derive(Copy)
+@repr(C) pub struct OsVersion { pub major: i64, pub minor: i64, pub patch: i64 }
+@derive(Copy)
+@repr(C) pub struct EventTypeSpec { pub class: u32, pub kind: u32 }
+@derive(Copy)
+@repr(C) pub struct HotKeyId { pub signature: u32, pub id: u32 }
+
+pub extern service Rt {
+    fn get_class(name: std.ffi.CStr) -> Cls = "objc_getClass"
+    fn register_sel(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn allocate_pair(sup: Cls, name: std.ffi.CStr, extra: u64) -> Cls = "objc_allocateClassPair"
+    fn register_pair(c: Cls) = "objc_registerClassPair"
+    fn add_ivar(c: Cls, name: std.ffi.CStr, size: u64, align: u8, types: std.ffi.CStr) -> u8 = "class_addIvar"
+    fn add_method(c: Cls, s: Sel, imp: u64, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn get_protocol(name: std.ffi.CStr) -> u64 = "objc_getProtocol"
+    fn add_protocol(c: Cls, p: u64) -> u8 = "class_addProtocol"
+    fn class_ivar(c: Cls, name: std.ffi.CStr) -> u64 = "class_getInstanceVariable"
+    fn get_ivar(o: u64, ivar: u64) -> u64 = "object_getIvar"
+    fn set_ivar(o: Obj, ivar: u64, value: u64) = "object_setIvar"
+    fn retain(o: Obj) -> Obj = "objc_retain"
+    fn release(o: Obj) = "objc_release"
+    fn cf_release(o: Obj) = "CFRelease"
+}
+
+pub extern service Cocoa {
+    @objc("alloc") fn alloc(c: Cls) -> Obj
+    @objc("new") fn new(c: Cls) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    // Strings, numbers, collections and data
+    @objc("initWithBytes:length:encoding:") fn init_bytes(o: Obj, b: [u8], encoding: u64) -> Obj
+    @objc("UTF8String") fn utf8(o: Obj) -> Option<str>
+    @objc("isEqualToString:") fn string_equals(a: Obj, b: Obj) -> bool
+    @objc("count") fn count(o: Obj) -> u64
+    @objc("objectAtIndex:") fn at(o: Obj, i: u64) -> Obj
+    @objc("objectForKey:") fn lookup(o: Obj, key: Obj) -> Option<Obj>
+    @objc("setObject:forKey:") fn put(o: Obj, value: Obj, key: Obj)
+    @objc("length") fn length(o: Obj) -> u64
+    @objc("getBytes:length:") fn get_bytes(o: Obj, mut out: [u8])
+    @objc("dataWithBytes:length:") fn data(c: Cls, b: [u8]) -> Obj
+    @objc("localizedDescription") fn localized_description(o: Obj) -> Obj
+    @objc("processInfo") fn process_info(c: Cls) -> Obj
+    @objc("systemUptime") fn system_uptime(o: Obj) -> f64
+    @objc("operatingSystemVersion") fn os_version(o: Obj) -> OsVersion
+    @objc("defaultCenter") fn default_center(c: Cls) -> Obj
+    @objc("addObserver:selector:name:object:") fn observe(center: Obj, observer: Obj, s: Sel, name: Obj, object: u64)
+    // Application and run loop
+    @objc("sharedApplication") fn shared_application(c: Cls) -> Obj
+    @objc("setActivationPolicy:") fn set_activation_policy(app: Obj, policy: i64) -> bool
+    @objc("setDelegate:") fn set_delegate(o: Obj, d: Obj)
+    @objc("run") fn run(app: Obj)
+    @objc("terminate:") fn terminate(app: Obj, sender: u64)
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, flag: bool)
+    @objc("timerWithTimeInterval:target:selector:userInfo:repeats:") fn timer(c: Cls, seconds: f64, target: Obj, s: Sel, info: u64, repeats: bool) -> Obj
+    @objc("currentRunLoop") fn current_run_loop(c: Cls) -> Obj
+    @objc("addTimer:forMode:") fn add_timer(loop_: Obj, timer: Obj, mode: Obj)
+    // Screens, windows and views
+    @objc("screens") fn screens(c: Cls) -> Obj
+    @objc("frame") fn frame(o: Obj) -> Rect
+    @objc("bounds") fn bounds(o: Obj) -> Rect
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(o: Obj, move r: Rect, style: u64, backing: u64, later: bool) -> Obj
+    @objc("initWithFrame:") fn init_frame(o: Obj, move r: Rect) -> Obj
+    @objc("setOpaque:") fn set_opaque(o: Obj, v: bool)
+    @objc("setBackgroundColor:") fn set_background_color(o: Obj, c: Obj)
+    @objc("setHasShadow:") fn set_has_shadow(o: Obj, v: bool)
+    @objc("setIgnoresMouseEvents:") fn set_ignores_mouse_events(o: Obj, v: bool)
+    @objc("setHidesOnDeactivate:") fn set_hides_on_deactivate(o: Obj, v: bool)
+    @objc("setLevel:") fn set_level(o: Obj, v: i64)
+    @objc("setCollectionBehavior:") fn set_collection_behavior(o: Obj, v: u64)
+    @objc("setContentView:") fn set_content_view(o: Obj, v: Obj)
+    @objc("contentView") fn content_view(o: Obj) -> Obj
+    @objc("setFrame:display:") fn set_frame_display(o: Obj, move r: Rect, display: bool)
+    @objc("setFrame:") fn set_frame(o: Obj, move r: Rect)
+    @objc("orderFrontRegardless") fn order_front_regardless(o: Obj)
+    @objc("setNeedsDisplay:") fn set_needs_display(o: Obj, v: bool)
+    @objc("setNeedsDisplayInRect:") fn set_needs_display_in(o: Obj, move r: Rect)
+    @objc("setReleasedWhenClosed:") fn set_released_when_closed(o: Obj, v: bool)
+    @objc("setTitle:") fn set_title(o: Obj, s: Obj)
+    @objc("title") fn title(o: Obj) -> Obj
+    @objc("center") fn center(o: Obj)
+    @objc("makeKeyAndOrderFront:") fn make_key_and_order_front(o: Obj, sender: u64)
+    @objc("addSubview:") fn add_subview(o: Obj, v: Obj)
+    @objc("buttonWithTitle:target:action:") fn button_with_title(c: Cls, title: Obj, target: Obj, action: Sel) -> Obj
+    @objc("setBezelStyle:") fn set_bezel_style(o: Obj, v: u64)
+    @objc("setFont:") fn set_font(o: Obj, f: Obj)
+    // Status item and menu
+    @objc("systemStatusBar") fn system_status_bar(c: Cls) -> Obj
+    @objc("statusItemWithLength:") fn status_item(bar: Obj, length: f64) -> Obj
+    @objc("button") fn button(item: Obj) -> Obj
+    @objc("setImage:") fn set_image(o: Obj, image: Option<Obj>)
+    @objc("setImagePosition:") fn set_image_position(o: Obj, v: u64)
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol_image(c: Cls, name: Obj, description: Obj) -> Option<Obj>
+    @objc("setMenu:") fn set_menu(o: Obj, m: Obj)
+    @objc("setAutoenablesItems:") fn set_autoenables_items(m: Obj, v: bool)
+    @objc("addItem:") fn add_item(m: Obj, item: Obj)
+    @objc("addItemWithTitle:action:keyEquivalent:") fn add_item_titled(m: Obj, title: Obj, action: u64, key: Obj) -> Obj
+    @objc("separatorItem") fn separator_item(c: Cls) -> Obj
+    @objc("setEnabled:") fn set_enabled(o: Obj, v: bool)
+    @objc("setTarget:") fn set_target(o: Obj, t: Obj)
+    @objc("setAction:") fn set_action(o: Obj, s: Sel)
+    // Input state
+    @objc("pressedMouseButtons") fn pressed_mouse_buttons(c: Cls) -> u64
+    @objc("modifierFlags") fn modifier_flags(c: Cls) -> u64
+    // Drawing
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn srgb(c: Cls, r: f64, g: f64, b: f64, a: f64) -> Obj
+    @objc("colorWithWhite:alpha:") fn white(c: Cls, w: f64, a: f64) -> Obj
+    @objc("clearColor") fn clear_color(c: Cls) -> Obj
+    @objc("whiteColor") fn white_color(c: Cls) -> Obj
+    @objc("colorWithAlphaComponent:") fn with_alpha(o: Obj, a: f64) -> Obj
+    @objc("set") fn set_color(o: Obj)
+    @objc("setFill") fn set_fill(o: Obj)
+    @objc("setStroke") fn set_stroke(o: Obj)
+    @objc("bezierPathWithOvalInRect:") fn oval(c: Cls, move r: Rect) -> Obj
+    @objc("bezierPathWithRoundedRect:xRadius:yRadius:") fn rounded(c: Cls, move r: Rect, rx: f64, ry: f64) -> Obj
+    @objc("bezierPath") fn path(c: Cls) -> Obj
+    @objc("moveToPoint:") fn move_to(o: Obj, move p: Pt)
+    @objc("lineToPoint:") fn line_to(o: Obj, move p: Pt)
+    @objc("setLineCapStyle:") fn set_line_cap(o: Obj, v: u64)
+    @objc("setLineJoinStyle:") fn set_line_join(o: Obj, v: u64)
+    @objc("setLineWidth:") fn set_line_width(o: Obj, w: f64)
+    @objc("stroke") fn stroke(o: Obj)
+    @objc("fill") fn fill(o: Obj)
+    @objc("systemFontOfSize:weight:") fn system_font(c: Cls, size: f64, weight: f64) -> Obj
+    @objc("monospacedDigitSystemFontOfSize:weight:") fn digit_font(c: Cls, size: f64, weight: f64) -> Obj
+    @objc("initWithString:attributes:") fn init_attributed(o: Obj, s: Obj, attributes: Obj) -> Obj
+    @objc("size") fn size(o: Obj) -> Pt
+    @objc("drawAtPoint:") fn draw_at(o: Obj, move p: Pt)
+    fn fill_rect(move r: Rect, op: u64) = "NSRectFillUsingOperation"
+}
+
+pub extern service Carbon {
+    fn application_target() -> u64 = "GetApplicationEventTarget"
+    fn install_handler(target: u64, handler: std.ffi.CFn<fn(u64, u64, u64) -> i32>, count: u64, spec: EventTypeSpec, user: u64, out: u64) -> i32 = "InstallEventHandler"
+    fn register_hot_key(code: u32, modifiers: u32, move id: HotKeyId, target: u64, options: u32, mut out: u64) -> i32 = "RegisterEventHotKey"
+}
+
+pub extern service Quartz {
+    fn preflight_post_event_access() -> bool = "CGPreflightPostEventAccess"
+    fn request_post_event_access() -> bool = "CGRequestPostEventAccess"
+    fn mouse_event(source: u64, kind: u32, move at: Pt, button: u32) -> Option<Obj> = "CGEventCreateMouseEvent"
+    fn scroll_event(source: u64, units: u32, count: u32, wheel1: i32, wheel2: i32, wheel3: i32) -> Option<Obj> = "CGEventCreateScrollWheelEvent2"
+    fn set_flags(e: Obj, flags: u64) = "CGEventSetFlags"
+    fn set_integer_field(e: Obj, field: u32, value: i64) = "CGEventSetIntegerValueField"
+    fn set_location(e: Obj, move at: Pt) = "CGEventSetLocation"
+    fn post(tap: u32, e: Obj) = "CGEventPost"
+}
+
+pub extern service Power {
+    fn copy_info() -> Option<Obj> = "IOPSCopyPowerSourcesInfo"
+    fn copy_list(info: Obj) -> Option<Obj> = "IOPSCopyPowerSourcesList"
+    fn description(info: Obj, source: Obj) -> Option<Obj> = "IOPSGetPowerSourceDescription"
+    fn providing_type(info: Obj) -> Option<Obj> = "IOPSGetProvidingPowerSourceType"
+}
+
+pub extern service Bluetooth {
+    @objc("initWithDelegate:queue:") fn init_central(o: Obj, delegate: Obj, queue: u64) -> Obj
+    @objc("state") fn state(o: Obj) -> i64
+    @objc("scanForPeripheralsWithServices:options:") fn scan(o: Obj, services: u64, options: u64)
+    @objc("stopScan") fn stop_scan(o: Obj)
+    @objc("connectPeripheral:options:") fn connect(o: Obj, p: Obj, options: u64)
+    @objc("cancelPeripheralConnection:") fn cancel(o: Obj, p: Obj)
+    @objc("name") fn name(p: Obj) -> Option<Obj>
+    @objc("setDelegate:") fn set_delegate(p: Obj, d: Obj)
+    @objc("discoverServices:") fn discover_services(p: Obj, uuids: u64)
+    @objc("services") fn services(p: Obj) -> Option<Obj>
+    @objc("discoverCharacteristics:forService:") fn discover_characteristics(p: Obj, uuids: u64, service: Obj)
+    @objc("characteristics") fn characteristics(s: Obj) -> Option<Obj>
+    @objc("UUID") fn uuid(c: Obj) -> Obj
+    @objc("UUIDString") fn uuid_string(u: Obj) -> Obj
+    @objc("setNotifyValue:forCharacteristic:") fn set_notify(p: Obj, on: bool, c: Obj)
+    @objc("value") fn value(c: Obj) -> Option<Obj>
+    @objc("writeValue:forCharacteristic:type:") fn write(p: Obj, data: Obj, c: Obj, kind: i64)
+    @objc("canSendWriteWithoutResponse") fn can_send(p: Obj) -> bool
+}
+
+/// The Objective-C class `name`, which the app links against.
+pub fn cls(name: str) -> Cls needs { Rt } {
+    provide { std.mem.Arena } { Rt.get_class(std.ffi.CStr.from_str(name) ?? c"NSObject") }
+}
+
+pub fn sel(name: str) -> Sel needs { Rt } {
+    provide { std.mem.Arena } { Rt.register_sel(std.ffi.CStr.from_str(name) ?? c"description") }
+}
+
+/// A new `NSString`, autoreleased by the run loop's pool.
+pub fn ns(s: str) -> Obj needs { Rt, Cocoa } {
+    Cocoa.init_bytes(Cocoa.alloc(cls("NSString")), std.bytes.of_str(s), 4)
+}
+
+/// The text of an `NSString`, or "" for `nil`.
+pub fn text(s: Option<Obj>) -> str needs { Cocoa } {
+    match s {
+        .Some(o) => Cocoa.utf8(o) ?? ""
+        .None => ""
+    }
+}
+
+/// The contents of an `NSData`.
+pub fn bytes_of(data: Obj) -> Vec<u8> needs { Cocoa } {
+    let out = Vec.filled(Cocoa.length(data), 0u8)
+    Cocoa.get_bytes(data, mut out)
+    out
+}
+
+pub fn uptime() -> f64 needs { Rt, Cocoa } { Cocoa.system_uptime(Cocoa.process_info(cls("NSProcessInfo"))) }
+
+/// Runs `cmd` every `seconds` on the main run loop, also while a menu is open.
+pub fn schedule(target: Obj, cmd: str, seconds: f64) needs { Rt, Cocoa } {
+    let timer = Cocoa.timer(cls("NSTimer"), seconds, target, sel(cmd), 0, true)
+    Cocoa.add_timer(Cocoa.current_run_loop(cls("NSRunLoop")), timer, ns("kCFRunLoopCommonModes"))
+}
+
+/// The handle stored in ivar `_state` of `obj`, an instance of class `class_name`.
+pub fn state_of(obj: u64, class_name: str) -> u64 needs { Rt } {
+    Rt.get_ivar(obj, Rt.class_ivar(cls(class_name), c"_state"))
+}
+
+pub fn set_state_of(obj: Obj, class_name: str, value: u64) needs { Rt } {
+    Rt.set_ivar(obj, Rt.class_ivar(cls(class_name), c"_state"), value)
+}
+
+/// A class method table entry: selector, C function address and type encoding.
+pub struct Method { pub name: str, pub imp: u64, pub types: str }
+
+/// Registers subclass `name` of `superclass` with a `_state` handle ivar, `methods` and `protocols`.
+pub fn define_class(name: str, superclass: str, methods: [Method], protocols: [str]) needs { Rt } {
+    provide { std.mem.Arena } {
+        let pair = Rt.allocate_pair(cls(superclass), std.ffi.CStr.from_str(name) ?? c"MusePointerObject", 0)
+        let _ = Rt.add_ivar(pair, c"_state", 8, 3, c"^v")
+        for m in methods {
+            let _ = Rt.add_method(pair, sel(m.name), m.imp, std.ffi.CStr.from_str(m.types) ?? c"v@:")
+        }
+        for p in protocols {
+            let proto = Rt.get_protocol(std.ffi.CStr.from_str(p) ?? c"NSObject")
+            if proto != 0 { let _ = Rt.add_protocol(pair, proto) }
+        }
+        Rt.register_pair(pair)
+    }
+}

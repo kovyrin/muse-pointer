@@ -1,0 +1,280 @@
+/// The runtime classes AppKit and CoreBluetooth call into, and the Blood functions behind their
+/// methods. Each method finds the app state through the `_state` handle of its receiver.
+namespace muse_pointer
+
+pub extern service Callbacks {
+    @c_symbol("muse_pointer_hot_key") fn hot_key() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("muse_pointer_draw") fn draw() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("muse_pointer_flipped") fn flipped() -> std.ffi.CFn<fn(u64, u64) -> bool>
+    @c_symbol("muse_pointer_tick") fn tick() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_slow_tick") fn slow_tick() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_link_tick") fn link_tick() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_replay_tick") fn replay_tick() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_resize") fn resize() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_change_mode") fn change_mode() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_open_test") fn open_test() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_test_click") fn test_click() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_toggle") fn toggle() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_calibrate") fn calibrate() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_clicks_only") fn clicks_only() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_quit") fn quit() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_menu_will_open") fn menu_will_open() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_menu_did_close") fn menu_did_close() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_will_terminate") fn will_terminate() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_ble_state") fn ble_state() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_ble_discover") fn ble_discover() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_ble_connect") fn ble_connect() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_ble_disconnect") fn ble_disconnect() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_ble_fail") fn ble_fail() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_ble_services") fn ble_services() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_ble_characteristics") fn ble_characteristics() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_ble_notify") fn ble_notify() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_ble_value") fn ble_value() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("muse_pointer_ble_ready") fn ble_ready() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+}
+
+priv fn method(name: str, imp: u64, types: str) -> Method { Method { name: name.clone(), imp, types: types.clone() } }
+
+priv fn define_classes() needs { Rt, Callbacks } {
+    define_class(DISPLAY, "NSView", [
+        method("drawRect:", Callbacks.draw().raw(), "v@:{CGRect={CGPoint=dd}{CGSize=dd}}"),
+        method("isFlipped", Callbacks.flipped().raw(), "B@:"),
+    ], [])
+    define_class(CONTROLLER, "NSObject", [
+        method("tick:", Callbacks.tick().raw(), "v@:@"),
+        method("slowTick:", Callbacks.slow_tick().raw(), "v@:@"),
+        method("linkTick:", Callbacks.link_tick().raw(), "v@:@"),
+        method("replayTick:", Callbacks.replay_tick().raw(), "v@:@"),
+        method("resize:", Callbacks.resize().raw(), "v@:@"),
+        method("changeMode:", Callbacks.change_mode().raw(), "v@:@"),
+        method("openTest:", Callbacks.open_test().raw(), "v@:@"),
+        method("testClick:", Callbacks.test_click().raw(), "v@:@"),
+        method("toggle:", Callbacks.toggle().raw(), "v@:@"),
+        method("calibrate:", Callbacks.calibrate().raw(), "v@:@"),
+        method("clickOnly:", Callbacks.clicks_only().raw(), "v@:@"),
+        method("quit:", Callbacks.quit().raw(), "v@:@"),
+        method("menuWillOpen:", Callbacks.menu_will_open().raw(), "v@:@"),
+        method("menuDidClose:", Callbacks.menu_did_close().raw(), "v@:@"),
+        method("applicationWillTerminate:", Callbacks.will_terminate().raw(), "v@:@"),
+        method("centralManagerDidUpdateState:", Callbacks.ble_state().raw(), "v@:@"),
+        method("centralManager:didDiscoverPeripheral:advertisementData:RSSI:", Callbacks.ble_discover().raw(), "v@:@@@@"),
+        method("centralManager:didConnectPeripheral:", Callbacks.ble_connect().raw(), "v@:@@"),
+        method("centralManager:didDisconnectPeripheral:error:", Callbacks.ble_disconnect().raw(), "v@:@@@"),
+        method("centralManager:didFailToConnectPeripheral:error:", Callbacks.ble_fail().raw(), "v@:@@@"),
+        method("peripheral:didDiscoverServices:", Callbacks.ble_services().raw(), "v@:@@"),
+        method("peripheral:didDiscoverCharacteristicsForService:error:", Callbacks.ble_characteristics().raw(), "v@:@@@"),
+        method("peripheral:didUpdateNotificationStateForCharacteristic:error:", Callbacks.ble_notify().raw(), "v@:@@@"),
+        method("peripheral:didUpdateValueForCharacteristic:error:", Callbacks.ble_value().raw(), "v@:@@@"),
+        method("peripheralIsReadyToSendWriteWithoutResponse:", Callbacks.ble_ready().raw(), "v@:@"),
+    ], ["NSApplicationDelegate", "NSMenuDelegate", "CBCentralManagerDelegate", "CBPeripheralDelegate"])
+}
+
+priv fn maybe(raw: u64) -> Option<Obj> { if raw == 0 { .None } else { .Some(Obj.from(raw)) } }
+
+/// Runs `f` on the app state behind controller `this`.
+@inline
+priv fn with_app(this: u64, f: |mut App| -> () from { f }) needs { Rt } {
+    let _ = std.hot.try_with_box_mut<App, ()>(state_of(this, CONTROLLER), f)
+}
+
+@c_fn("muse_pointer_hot_key")
+pub fn on_hot_key(next: u64, event: u64, app: u64) -> i32 {
+    provide { Rt, Cocoa } {
+        let _ = std.hot.try_with_box_mut<App, ()>(app, |mut a: App| { a.toggle() })
+    }
+    0
+}
+
+@c_fn("muse_pointer_draw")
+pub fn on_draw(this: u64, cmd: u64) {
+    provide { Rt, Cocoa } {
+        let bounds = Cocoa.bounds(Obj.from(this))
+        let _ = std.hot.try_with_box<DisplayState, ()>(state_of(this, DISPLAY), |d: DisplayState| { d.draw(bounds) })
+    }
+}
+
+@c_fn("muse_pointer_flipped")
+pub fn on_flipped(this: u64, cmd: u64) -> bool { true }
+
+@c_fn("muse_pointer_tick")
+pub fn on_tick(this: u64, cmd: u64, timer: u64) {
+    provide { Rt, Cocoa, Quartz } { with_app(this) { a => a.tick() } }
+}
+
+@c_fn("muse_pointer_slow_tick")
+pub fn on_slow_tick(this: u64, cmd: u64, timer: u64) {
+    provide { Rt, Cocoa, Power } { with_app(this) { a => a.slow_tick() } }
+}
+
+@c_fn("muse_pointer_link_tick")
+pub fn on_link_tick(this: u64, cmd: u64, timer: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].poll(mut a.stream, uptime()) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_replay_tick")
+pub fn on_replay_tick(this: u64, cmd: u64, timer: u64) {
+    provide { Rt, Cocoa } {
+        with_app(this) { a =>
+            if !a.replays.is_empty() { a.replays[0].pump(mut a.stream, uptime()) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_resize")
+pub fn on_resize(this: u64, cmd: u64, note: u64) {
+    provide { Rt, Cocoa } { with_app(this) { a => a.resize() } }
+}
+
+@c_fn("muse_pointer_change_mode")
+pub fn on_change_mode(this: u64, cmd: u64, sender: u64) {
+    provide { Rt, Cocoa, Quartz } { with_app(this) { a => a.change_mode() } }
+}
+
+@c_fn("muse_pointer_open_test")
+pub fn on_open_test(this: u64, cmd: u64, sender: u64) {
+    provide { Rt, Cocoa } { with_app(this) { a => a.open_test() } }
+}
+
+@c_fn("muse_pointer_test_click")
+pub fn on_test_click(this: u64, cmd: u64, sender: u64) {
+    provide { Rt, Cocoa } { with_app(this) { a => a.test_click(Obj.from(sender)) } }
+}
+
+@c_fn("muse_pointer_toggle")
+pub fn on_toggle(this: u64, cmd: u64, sender: u64) {
+    provide { Rt, Cocoa } { with_app(this) { a => a.toggle() } }
+}
+
+@c_fn("muse_pointer_calibrate")
+pub fn on_calibrate(this: u64, cmd: u64, sender: u64) {
+    provide { Rt, Cocoa } { with_app(this) { a => a.calibrate() } }
+}
+
+@c_fn("muse_pointer_clicks_only")
+pub fn on_clicks_only(this: u64, cmd: u64, sender: u64) {
+    provide { Rt, Cocoa } { with_app(this) { a => a.clicks_only() } }
+}
+
+@c_fn("muse_pointer_quit")
+pub fn on_quit(this: u64, cmd: u64, sender: u64) {
+    // Not inside the app state: terminating calls `applicationWillTerminate:` right away.
+    provide { Rt, Cocoa } { Cocoa.terminate(Cocoa.shared_application(cls("NSApplication")), 0) }
+}
+
+@c_fn("muse_pointer_menu_will_open")
+pub fn on_menu_will_open(this: u64, cmd: u64, menu: u64) {
+    provide { Rt } { with_app(this) { a => a.in_menu = true } }
+}
+
+@c_fn("muse_pointer_menu_did_close")
+pub fn on_menu_did_close(this: u64, cmd: u64, menu: u64) {
+    provide { Rt, Cocoa } {
+        with_app(this) { a =>
+            a.in_menu = false
+            a.held_until = uptime()
+        }
+    }
+}
+
+@c_fn("muse_pointer_will_terminate")
+pub fn on_will_terminate(this: u64, cmd: u64, note: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].stop() }
+        }
+    }
+}
+
+@c_fn("muse_pointer_ble_state")
+pub fn on_ble_state(this: u64, cmd: u64, central: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].did_update_state(mut a.stream) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_ble_discover")
+pub fn on_ble_discover(this: u64, cmd: u64, central: u64, peripheral: u64, advertisement: u64, rssi: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].did_discover(mut a.stream, Obj.from(peripheral), Obj.from(advertisement), uptime(), Obj.from(this)) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_ble_connect")
+pub fn on_ble_connect(this: u64, cmd: u64, central: u64, peripheral: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].did_connect(Obj.from(peripheral)) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_ble_disconnect")
+pub fn on_ble_disconnect(this: u64, cmd: u64, central: u64, peripheral: u64, error: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].did_end(mut a.stream, Obj.from(peripheral), maybe(error), "The Muse disconnected.", uptime()) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_ble_fail")
+pub fn on_ble_fail(this: u64, cmd: u64, central: u64, peripheral: u64, error: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].did_end(mut a.stream, Obj.from(peripheral), maybe(error), "The connection failed.", uptime()) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_ble_services")
+pub fn on_ble_services(this: u64, cmd: u64, peripheral: u64, error: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].did_discover_services(mut a.stream, Obj.from(peripheral), maybe(error), uptime()) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_ble_characteristics")
+pub fn on_ble_characteristics(this: u64, cmd: u64, peripheral: u64, service: u64, error: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].did_discover_characteristics(mut a.stream, Obj.from(peripheral), Obj.from(service), maybe(error), uptime()) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_ble_notify")
+pub fn on_ble_notify(this: u64, cmd: u64, peripheral: u64, characteristic: u64, error: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].did_update_notification_state(mut a.stream, Obj.from(peripheral), Obj.from(characteristic), maybe(error), uptime()) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_ble_value")
+pub fn on_ble_value(this: u64, cmd: u64, peripheral: u64, characteristic: u64, error: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].did_update_value(mut a.stream, Obj.from(peripheral), Obj.from(characteristic), maybe(error), uptime()) }
+        }
+    }
+}
+
+@c_fn("muse_pointer_ble_ready")
+pub fn on_ble_ready(this: u64, cmd: u64, peripheral: u64) {
+    provide { Rt, Cocoa, Bluetooth } {
+        with_app(this) { a =>
+            if !a.links.is_empty() { a.links[0].ready_to_send(Obj.from(peripheral)) }
+        }
+    }
+}

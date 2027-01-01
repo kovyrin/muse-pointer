@@ -1,0 +1,431 @@
+/// Head motion and wink detection: the gyroscope pointer, the forehead wink detector, the
+/// recentering head shake and the pointer position just before a wink.
+namespace muse_pointer
+
+@derive(Copy)
+pub struct V2 { pub x: f64, pub y: f64 }
+
+pub fn V3.zero() -> V3 { V3 { x: 0.0, y: 0.0, z: 0.0 } }
+pub fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn V3.scaled(a: V3, k: f64) -> V3 { V3 { x: k * a.x, y: k * a.y, z: k * a.z } }
+pub fn V3.over(a: V3, k: f64) -> V3 { V3 { x: a.x / k, y: a.y / k, z: a.z / k } }
+pub fn V3.dot(a: V3, b: V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn V3.norm(a: V3) -> f64 { std.f64.sqrt(a.dot(a)) }
+pub fn V3.unit(a: V3) -> V3 { a.over(a.norm()) }
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+pub fn V2.dot(a: V2, b: V2) -> f64 { a.x * b.x + a.y * b.y }
+pub fn V2.norm(a: V2) -> f64 { std.f64.sqrt(a.dot(a)) }
+pub fn V2.unit(a: V2) -> V2 { let n = a.norm(); V2 { x: a.x / n, y: a.y / n } }
+
+/// `max` and `min` with Swift's tie and NaN behavior, so thresholds compare the same way.
+pub fn fmax(x: f64, y: f64) -> f64 { if y >= x { y } else { x } }
+pub fn fmin(x: f64, y: f64) -> f64 { if y < x { y } else { x } }
+
+pub fn degrees(r: f64) -> f64 { r * 180.0 / std.f64.PI }
+
+pub fn mean(x: [f64]) -> f64 {
+    let total = 0.0
+    for v in x { total += v }
+    total / x.len().to_f64()
+}
+
+pub fn median(x: [f64]) -> f64 {
+    let s = x.to_vec()
+    s.sort_by { a, b => if a < b { Ordering.Less } else if b < a { Ordering.Greater } else { Ordering.Equal } }
+    let n = s.len()
+    if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
+}
+
+/// Population standard deviation.
+pub fn stddev(x: [f64]) -> f64 {
+    let m = mean(x)
+    let total = 0.0
+    for v in x { total += (v - m) * (v - m) }
+    std.f64.sqrt(total / x.len().to_f64())
+}
+
+pub fn diff(x: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 1..x.len() { out.push(x[i] - x[i - 1]) }
+    out
+}
+
+pub fn sum3(rows: [V3]) -> V3 {
+    let total = V3.zero()
+    for r in rows { total = total.add(r) }
+    total
+}
+
+/// Why the pointer could not start.
+pub struct PointerError { pub message: str }
+
+/// Turns gyroscope rates into a smoothed head angle. Gravity corrects pitch but not yaw.
+pub struct Pointer {
+    pub bias: V3
+    pub up: V3
+    pub left: V3
+    pub forward: V3
+    pub yaw: f64
+    pub pitch: f64
+    pub x: f64
+    pub y: f64
+}
+
+pub fn Pointer.start(acc: [V3], gyro: [V3]) -> Pointer fails { PointerError } {
+    let gravity = sum3(acc).over(acc.len().to_f64())
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let zs: Vec<f64> = []
+    for g in gyro { xs.push(g.x); ys.push(g.y); zs.push(g.z) }
+    let bias = V3 { x: median(xs), y: median(ys), z: median(zs) }
+    let spread = 0.0
+    for g in gyro { spread = fmax(spread, g.sub(bias).norm()) }
+    if !(0.86 < gravity.norm() && gravity.norm() < 1.14 && bias.norm() <= 6.0 && spread <= 4.0) {
+        fail PointerError { message: "Keep your head still." }
+    }
+    let up = gravity.unit()
+    let side = up.cross(V3 { x: 1.0, y: 0.0, z: 0.0 })
+    if side.norm() < 0.3 { fail PointerError { message: "Check the position of the Muse." } }
+    let left = side.unit()
+    Pointer { bias, up, left, forward: left.cross(up), yaw: 0.0, pitch: 0.0, x: 0.0, y: 0.0 }
+}
+
+pub fn Pointer.move_by(mut p: Pointer, gravity: V3, samples: [V3]) -> (f64, f64) {
+    let g = gravity.norm()
+    let good = 0.91 < g && g < 1.09
+    let tilt = 0.0
+    if good {
+        let vertical = gravity.over(g)
+        p.up = p.up.scaled(0.87).add(vertical.scaled(0.13)).unit()
+        tilt = degrees(std.f64.asin(fmin(1.0, fmax(-1.0, -vertical.dot(p.forward)))))
+    }
+    // Correct slow changes in the zero rate only near rest.
+    let spread = 0.0
+    for s in samples { spread = fmax(spread, s.sub(p.bias).norm()) }
+    if good && spread < 1.4 {
+        p.bias = p.bias.add(sum3(samples).over(samples.len().to_f64()).sub(p.bias).scaled(0.035))
+    }
+    for sample in samples {
+        let rate = sample.sub(p.bias)
+        let dx = rate.dot(p.up)
+        let dy = -rate.dot(p.left)
+        if std.f64.abs(dx) < 0.55 { dx = 0.0 }
+        if std.f64.abs(dy) < 0.32 { dy = 0.0 }
+        p.yaw += dx / MOTION_RATE
+        p.pitch += dy / MOTION_RATE
+        if good { p.pitch += (tilt - p.pitch) * 2.4 / MOTION_RATE }
+        // Reduce small movements. Give faster movements a shorter delay.
+        let k = 1.0 - std.f64.exp(-fmin(55.0, 12.0 + 2.0 * std.f64.hypot(dx, dy)) / MOTION_RATE)
+        p.x += k * (p.yaw - p.x)
+        p.y += k * (p.pitch - p.y)
+    }
+    (p.x, p.y)
+}
+
+pub struct WinkEvent {
+    pub onset: f64
+    pub peak: f64
+    pub common: f64
+    pub fast: f64
+    pub direction: V2
+    pub reason: str
+    pub return_onset: Option<f64>
+}
+
+@derive(Copy)
+priv struct Row { stamp: f64, af7: f64, af8: f64, lateral0: f64, lateral1: f64, common: f64 }
+
+@derive(Copy)
+pub struct Example { pub peak: f64, pub direction: V2, pub fast: f64 }
+
+@derive(Copy)
+pub struct Reference { pub peak: f64, pub direction: V2 }
+
+/// Detects a wink from the left-right voltage difference at the forehead.
+/// A blink moves both sides together, so it cannot pass as a wink.
+pub struct Wink {
+    pub examples: Vec<Example>
+    pub fast_floor: f64
+    pub reference: Option<Reference>
+    priv recent: Vec<Row>
+    priv base: Option<V4>
+    priv smooth: V4
+    pub start: Option<f64>
+    pub block: f64
+    pub ready_at: f64
+    priv peak: f64
+    priv count: u64
+    priv common: f64
+    priv direction: V2
+}
+
+pub fn Wink.new() -> Wink {
+    Wink {
+        examples: [],
+        fast_floor: 0.0,
+        reference: .None,
+        recent: [],
+        base: .None,
+        smooth: V4 { a: 0.0, b: 0.0, c: 0.0, d: 0.0 },
+        start: .None,
+        block: 0.0,
+        ready_at: 0.0,
+        peak: 0.0,
+        count: 0,
+        common: 0.0,
+        direction: V2 { x: 0.0, y: 0.0 },
+    }
+}
+
+pub fn Wink.reset(mut w: Wink) {
+    w.recent.clear()
+    w.base = .None
+    w.start = .None
+    w.block = 0.0
+    w.ready_at = 0.0
+    w.peak = 0.0
+    w.count = 0
+}
+
+pub fn Wink.threshold(w: Wink, sensitivity: f64) -> f64 {
+    match w.reference {
+        .Some(r) => fmax(50.0, r.peak * 0.80 / sensitivity)
+        .None => fmax(45.0, 50.0 / sensitivity)
+    }
+}
+
+priv fn fast_signal(rows: [Row]) -> f64 {
+    let a: Vec<f64> = []
+    let b: Vec<f64> = []
+    for r in rows { a.push(r.af7); b.push(r.af8) }
+    (stddev(diff(a)) + stddev(diff(b))) / 2.0
+}
+
+/// A weak wink can have a larger return pulse in the opposite direction.
+priv fn Wink.weak_start(w: Wink, threshold: f64, sensitivity: f64) -> Option<(f64, f64)> {
+    let .Some(reference) = w.reference else { return .None }
+    let .Some(start) = w.start else { return .None }
+    if !(w.direction.dot(reference.direction) <= -0.94 && std.f64.abs(w.direction.x) >= 2.0 * std.f64.abs(w.direction.y)
+        && w.peak >= fmax(fmax(65.0, 0.55 * threshold), 0.4 * w.common)) {
+        return .None
+    }
+    // Examine 60 samples before the return pulse. Exclude the last 6 samples.
+    let n = w.recent.len()
+    let before = if w.count >= n { 0 } else { n - w.count }
+    let end = if before >= 6 { before - 6 } else { 0 }
+    let begin = if end >= 60 { end - 60 } else { 0 }
+    if end - begin < 60 || start - w.recent[begin].stamp > 0.35 { return .None }
+    let sign = if reference.direction.x > 0.0 { 1.0 } else if reference.direction.x < 0.0 { -1.0 } else { 0.0 }
+    let top = 0.0
+    let first: Option<f64> = .None
+    let matches: u64 = 0
+    for i in begin..end {
+        let row = w.recent[i]
+        let f = row.lateral0 * sign
+        top = fmax(top, std.f64.abs(f))
+        if f >= fmax(24.0, 0.15 * threshold) && f >= 2.0 * std.f64.abs(row.lateral1) && f >= 0.32 * row.common {
+            if first is .None { first = .Some(row.stamp) }
+            matches += 1
+        }
+    }
+    if !(top < threshold) || matches < 32 { return .None }
+    if fast_signal(w.recent.view_of()[begin..end]) < fmax(10.0, 2.0 * w.fast_floor) / sensitivity { return .None }
+    .Some((first ?? 0.0, start))
+}
+
+pub fn Wink.feed(mut w: Wink, stamp: f64, sample: V4, sensitivity: f64) -> Option<WinkEvent> {
+    if w.base is .None {
+        w.base = .Some(sample)
+        w.smooth = sample
+    }
+    w.smooth = V4 {
+        a: 0.72 * w.smooth.a + 0.28 * sample.a,
+        b: 0.72 * w.smooth.b + 0.28 * sample.b,
+        c: 0.72 * w.smooth.c + 0.28 * sample.c,
+        d: 0.72 * w.smooth.d + 0.28 * sample.d,
+    }
+    let base = w.base ?? sample
+    let left = w.smooth.a - base.a
+    let a = w.smooth.b - base.b
+    let b = w.smooth.c - base.c
+    let right = w.smooth.d - base.d
+    let lateral = V2 { x: a - b, y: left - right }
+    let common_now = std.f64.abs((a + b - left - right) / 2.0)
+    w.recent.push(Row { stamp, af7: sample.b, af8: sample.c, lateral0: lateral.x, lateral1: lateral.y, common: common_now })
+    if w.recent.len() > 128 { drop_front(mut w.recent, w.recent.len() - 128) }
+    // During calibration and for weak winks, ear noise must not start a pulse.
+    let weak = match w.reference {
+        .Some(r) => r.peak < 70.0
+        .None => true
+    }
+    let level = if weak { std.f64.abs(a - b) } else { lateral.norm() }
+    if w.start is .None {
+        w.base = .Some(V4 {
+            a: base.a + 0.027 * left,
+            b: base.b + 0.027 * a,
+            c: base.c + 0.027 * b,
+            d: base.d + 0.027 * right,
+        })
+        if stamp < w.block || level < fmax(32.0, w.threshold(sensitivity) * 0.45) { return .None }
+        w.start = .Some(stamp)
+        w.peak = 0.0
+        w.count = 0
+    }
+    w.count += 1
+    if level > w.peak {
+        w.peak = level
+        w.direction = lateral.unit()
+        w.common = common_now
+    }
+    if w.count < 58 && (w.count < 12 || level > w.peak * 0.42) { return .None }
+    let threshold = w.threshold(sensitivity)
+    // Compare rapid voltage changes with the calibration examples.
+    let n = w.recent.len()
+    let from = if w.count + 23 >= n { 0 } else { n - w.count - 23 }
+    let fast = fast_signal(w.recent.view_of()[from..n])
+    let reason = ""
+    if w.peak < threshold {
+        reason = "Weak pulse"
+    } else if w.peak < 0.24 * w.common {
+        reason = "Both eyes"
+    } else if std.f64.abs(w.direction.x) < 2.0 * std.f64.abs(w.direction.y) {
+        reason = "Ear signal"
+    } else if weak && w.peak < 70.0 && fast < 6.0 / sensitivity {
+        reason = "Weak fast signal"
+    } else if w.peak < 1.4 * threshold && fast < w.fast_floor / sensitivity {
+        reason = "Weak fast signal"
+    } else if w.reference is .Some(r) {
+        if w.direction.dot(r.direction) < 0.85 { reason = "Different direction" }
+    }
+    let event = WinkEvent {
+        onset: w.start ?? stamp,
+        peak: w.peak,
+        common: w.common,
+        fast,
+        direction: w.direction,
+        reason,
+        return_onset: .None,
+    }
+    if !event.reason.is_empty() {
+        if w.weak_start(threshold, sensitivity) is .Some((onset, back)) {
+            event.onset = onset
+            event.return_onset = .Some(back)
+            event.reason = ""
+        }
+    }
+    w.start = .None
+    w.base = .Some(w.smooth)
+    w.block = stamp + (if event.reason.is_empty() { 0.85 } else { 0.09 })
+    if event.reason.is_empty() { w.ready_at = w.block }
+    .Some(event)
+}
+
+pub fn Wink.learn(mut w: Wink, event: WinkEvent) {
+    if w.examples.get_cloned(0) is .Some(first) {
+        if first.direction.dot(event.direction) < 0.85 { w.examples.clear() }
+    }
+    w.examples.push(Example { peak: event.peak, direction: event.direction, fast: event.fast })
+    if w.examples.len() == 2 {
+        let e0 = w.examples[0]
+        let e1 = w.examples[1]
+        w.fast_floor = fmin(5.0, 0.38 * (if e1.fast < e0.fast { e1.fast } else { e0.fast }))
+        let sum = V2 { x: e0.direction.x + e1.direction.x, y: e0.direction.y + e1.direction.y }
+        w.reference = .Some(Reference { peak: if e1.peak < e0.peak { e1.peak } else { e0.peak }, direction: sum.unit() })
+    }
+}
+
+@derive(Copy)
+priv struct Stroke { start: f64, angle: f64, top: f64 }
+
+/// A "no" head shake: a turn, two changes of direction, then a still interval.
+pub struct CenterGesture {
+    priv strokes: Vec<Stroke>
+    priv last: Option<f64>
+    priv armed: Option<f64>
+    priv still: Option<f64>
+}
+
+pub fn CenterGesture.new() -> CenterGesture {
+    CenterGesture { strokes: [], last: .None, armed: .None, still: .None }
+}
+
+pub fn CenterGesture.update(mut g: CenterGesture, stamp: f64, speed: f64, is_still: bool) -> str {
+    if g.armed is .Some(armed) {
+        if stamp - armed > 4.0 {
+            g.clear()
+            return "Cancel"
+        }
+        if !is_still {
+            g.still = .None
+        } else if g.still is .Some(still) {
+            if stamp - still >= 0.35 {
+                g.clear()
+                return "Center"
+            }
+        } else {
+            g.still = .Some(stamp)
+        }
+        return "Face the center and keep still"
+    }
+    if g.last is .Some(last) {
+        if stamp - last > 0.23 { g.strokes.clear() }
+    }
+    if std.f64.abs(speed) < 15.0 { return "" }
+    g.last = .Some(stamp)
+    let n = g.strokes.len()
+    if n == 0 || speed * g.strokes[n - 1].angle < 0.0 {
+        g.strokes.push(Stroke { start: stamp, angle: 0.0, top: 0.0 })
+        if g.strokes.len() > 3 { drop_front(mut g.strokes, 1) }
+    }
+    let i = g.strokes.len() - 1
+    let s = g.strokes[i]
+    g.strokes[i] = Stroke { start: s.start, angle: s.angle + speed / MOTION_RATE, top: fmax(s.top, std.f64.abs(speed)) }
+    if g.strokes.len() == 3 {
+        let first = g.strokes[0]
+        let middle = g.strokes[1]
+        let last = g.strokes[2]
+        let low = first.top
+        if middle.top < low { low = middle.top }
+        if last.top < low { low = last.top }
+        if stamp - first.start <= 1.15 && std.f64.abs(first.angle) >= 5.0 && std.f64.abs(middle.angle) >= 13.0
+            && std.f64.abs(last.angle) >= 4.0 && low >= 32.0 {
+            g.armed = .Some(stamp)
+            return "Face the center and keep still"
+        }
+    }
+    ""
+}
+
+priv fn CenterGesture.clear(mut g: CenterGesture) {
+    g.strokes.clear()
+    g.last = .None
+    g.armed = .None
+    g.still = .None
+}
+
+@derive(Copy)
+pub struct Track { pub time: f64, pub x: f64, pub y: f64, pub path: f64 }
+
+@derive(Copy)
+pub struct Position { pub x: f64, pub y: f64, pub rms: f64 }
+
+/// The pointer position just before a pulse. The last 100 ms is excluded because
+/// the head moves with the wink.
+pub fn anchor(history: [Track], onset: f64) -> Option<Position> {
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let last = 0.0
+    for row in history {
+        if onset - 0.32 <= row.time && row.time <= onset - 0.10 {
+            xs.push(row.x)
+            ys.push(row.y)
+            last = row.time
+        }
+    }
+    if xs.len() < 3 || last < onset - 0.21 { return .None }
+    .Some(Position { x: median(xs), y: median(ys), rms: std.f64.hypot(stddev(xs), stddev(ys)) })
+}

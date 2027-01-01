@@ -1,0 +1,76 @@
+/// A saved packet stream: raw Muse 2 Bluetooth payloads with their arrival times.
+/// The app can replay one with `--replay`, and the tests use one to check the engine.
+namespace muse_pointer
+
+@derive(Copy, Eq)
+pub enum Source { Eeg { channel: i64 }, Accelerometer, Gyroscope, Telemetry }
+
+pub struct Packet { pub time: f64, pub source: Source, pub payload: Vec<u8> }
+
+/// A recording that is not valid JSON or has a malformed packet.
+@derive(Copy, Show)
+pub struct BadRecording {}
+
+pub struct Recording { pub packets: Vec<Packet> }
+
+/// Reads `{"packets": [[time, source, hex], ...]}`, where source is an EEG channel number,
+/// `"accelerometer"`, `"gyroscope"` or anything else for telemetry. Times never go backwards.
+pub fn Recording.parse(data: [u8]) -> Recording fails { BadRecording } {
+    let packets: Vec<Packet> = []
+    let ok = try {
+        let rows = std.json.Cursor.new(data).field("packets")?
+        if rows.kind()? != std.json.Kind.Array { fail BadRecording {} }
+        let previous = 0.0
+        loop {
+            let .Some(row) = rows.next_elem()? else { break }
+            if row.kind()? != std.json.Kind.Array { fail BadRecording {} }
+            let time_c = row.index(0)?
+            let source_c = row.index(1)?
+            let hex_c = row.index(2)?
+            if array_len(row)? != 3 { fail BadRecording {} }
+            if time_c.kind()? != std.json.Kind.Number || hex_c.kind()? != std.json.Kind.Str { fail BadRecording {} }
+            let time = time_c.as_f64()?
+            if !std.f64.is_finite(time) || time < previous { fail BadRecording {} }
+            previous = time
+            let source = match source_c.kind()? {
+                std.json.Kind.Number => Source.Eeg(source_c.as_i64()?)
+                std.json.Kind.Str => match source_c.as_str()? {
+                    "accelerometer" => Source.Accelerometer
+                    "gyroscope" => Source.Gyroscope
+                    _ => Source.Telemetry
+                }
+                _ => Source.Telemetry
+            }
+            let hex = hex_c.as_str()?
+            if hex.len() % 2 != 0 { fail BadRecording {} }
+            packets.push(Packet { time, source, payload: std.enc.hex_decode_vec(hex)? })
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+        std.Malformed { .. } => false
+        BadRecording { .. } => false
+    }
+    if !ok { fail BadRecording {} }
+    Recording { packets }
+}
+
+/// Elements in the JSON array at `c`.
+priv fn array_len(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let it = c
+    let n: u64 = 0
+    loop {
+        let .Some(_) = it.next_elem()? else { break }
+        n += 1
+    }
+    n
+}
+
+pub fn MuseStream.receive(mut s: MuseStream, packet: Packet, arrival: f64) {
+    match packet.source {
+        .Eeg(channel) => s.eeg(channel, packet.payload, arrival)
+        .Accelerometer => s.accel(packet.payload, arrival)
+        .Gyroscope => s.gyro(packet.payload, arrival)
+        .Telemetry => s.telemetry(packet.payload, arrival)
+    }
+}

@@ -1,0 +1,532 @@
+/// The menu-bar app: owns the Muse stream, the engine, the overlay, the menu, live clicks and
+/// scrolling. Everything runs on the main thread; AppKit and CoreBluetooth call back into it
+/// through the runtime classes `main` registers.
+namespace muse_pointer
+
+priv const CONTROLLER: str = "MusePointerController"
+priv const DISPLAY: str = "MusePointerDisplay"
+
+/// Plays a saved packet stream in real time, in a loop, instead of a headset.
+pub struct Replay {
+    pub recording: Recording
+    pub start: f64
+    pub next: u64
+}
+
+pub const REPLAY_STATUS: str = "Replay · clicks and scrolling disabled"
+
+/// Starts the recording from the top.
+pub fn Replay.play(mut r: Replay, mut stream: MuseStream, now: f64) {
+    stream.begin_connection()
+    stream.state = StreamState.Stream
+    r.start = now
+    r.next = 0
+}
+
+/// Delivers the packets that are due, with their recorded arrival times, and loops one second
+/// after the last one.
+pub fn Replay.pump(mut r: Replay, mut stream: MuseStream, now: f64) {
+    let packets = r.recording.packets.view_of()
+    while r.next < packets.len() && r.start + packets[r.next].time <= now {
+        stream.receive(packets[r.next], r.start + packets[r.next].time)
+        r.next += 1
+    }
+    let end = if packets.is_empty() { 0.0 } else { packets[packets.len() - 1].time } + 1.0
+    if now - r.start >= end { r.play(mut stream, now) }
+}
+
+pub struct App {
+    pub stream: MuseStream
+    /// Zero or one each: the engine once a screen is known, and the headset link or the replay.
+    pub engines: Vec<Engine>
+    pub links: Vec<MuseLink>
+    pub replays: Vec<Replay>
+    pub controller: Obj
+    pub panel: Obj
+    pub view: Obj
+    /// The `DisplayState` box the overlay view draws from.
+    pub display: u64
+    pub item: Obj
+    pub device: Obj
+    pub power: Obj
+    pub signal: Obj
+    pub notice: Obj
+    pub toggle_item: Obj
+    pub clicks_item: Obj
+    pub test_window: Obj
+    pub test_button: Option<Obj>
+    pub test_count: u64
+    pub shortcut: bool
+    pub gate: ClickGate
+    pub wheel: VerticalWheel
+    pub in_menu: bool
+    /// The last time the menu, a mouse button or a modifier key held input back.
+    pub held_until: f64
+    pub was_held: bool
+    pub last_update: f64
+    pub charge: Option<f64>
+    pub source: str
+    pub bounds: Bounds
+    /// The titles last set, so unchanged text is not set again.
+    pub item_title: str
+    pub toggle_title: str
+    pub signal_title: str
+    pub power_title: str
+    pub device_title: str
+}
+
+priv fn set_text(item: Obj, s: str) needs { Rt, Cocoa } { Cocoa.set_title(item, ns(s)) }
+
+/// Applies an overlay change outside the display box, since AppKit may draw right away.
+priv fn redraw(view: Obj, change: Invalidation) needs { Cocoa } {
+    match change {
+        .Nothing => {}
+        .Everything => Cocoa.set_needs_display(view, true)
+        .Areas(rects) => for r in rects { Cocoa.set_needs_display_in(view, r) }
+    }
+}
+
+pub fn App.display_live(a: App) -> bool {
+    std.hot.try_with_box<DisplayState, bool>(a.display, |d: DisplayState| -> bool { d.live }) ?? false
+}
+
+pub fn App.display_frame(a: App) -> Option<Frame> {
+    std.hot.try_with_box<DisplayState, Option<Frame>>(a.display, |d: DisplayState| -> Option<Frame> { d.frame.clone() }) ?? .None
+}
+
+priv fn App.set_live(a: App, live: bool) needs { Cocoa } {
+    let change = std.hot.try_with_box_mut<DisplayState, Invalidation>(a.display, |mut d: DisplayState| -> Invalidation { d.set_live(live) }) ?? Invalidation.Nothing
+    redraw(a.view, change)
+}
+
+priv fn App.set_display_frame(a: App, move frame: Option<Frame>) needs { Cocoa } {
+    let change = std.hot.try_with_box_mut<DisplayState, Invalidation>(a.display, |mut d: DisplayState| -> Invalidation { d.show(move frame) }) ?? Invalidation.Nothing
+    redraw(a.view, change)
+}
+
+priv fn App.set_item_title(mut a: App, title: str) needs { Rt, Cocoa } {
+    if a.item_title == title { return }
+    a.item_title = title.clone()
+    set_text(Cocoa.button(a.item), title)
+}
+
+pub fn App.disarm(mut a: App) needs { Rt, Cocoa } {
+    if a.display_live() { set_text(a.notice, "Clicks and scrolling off.") }
+    a.gate.stop()
+    a.wheel = VerticalWheel.new()
+    a.set_live(false)
+    set_text(a.clicks_item, "Enable clicks and scrolling")
+}
+
+/// Fits the overlay to the main display and tells the engine its size.
+pub fn App.resize(mut a: App) needs { Rt, Cocoa } {
+    a.disarm()
+    let screens = Cocoa.screens(cls("NSScreen"))
+    if Cocoa.count(screens) == 0 { return }
+    let frame = Cocoa.frame(Cocoa.at(screens, 0))
+    Cocoa.set_frame_display(a.panel, frame, true)
+    Cocoa.set_frame(a.view, Rect { x: 0.0, y: 0.0, w: frame.w, h: frame.h })
+    a.bounds = Bounds { x: 0.0, y: 0.0, width: frame.w, height: frame.h }
+    let now = uptime()
+    if a.engines.is_empty() {
+        a.engines.push(Engine.new(a.stream, frame.w, frame.h, now))
+    } else {
+        a.engines[0].resize(a.stream, frame.w, frame.h, now)
+    }
+}
+
+/// About 50 frames a second from the engine to the overlay.
+pub fn App.tick(mut a: App) needs { Rt, Cocoa, Quartz } {
+    if a.engines.is_empty() { return }
+    let now = uptime()
+    let frame = a.engines[0].frame(a.stream, now)
+    a.charge = a.stream.charge(now)
+    a.source = if !a.replays.is_empty() {
+        REPLAY_STATUS.clone()
+    } else if !a.links.is_empty() {
+        a.links[0].status.clone()
+    } else {
+        ""
+    }
+    a.show(move frame)
+}
+
+priv fn post_click(at: Pt) needs { Quartz, Rt } {
+    let down = Quartz.mouse_event(0, 1, at, 0)
+    let up = Quartz.mouse_event(0, 2, at, 0)
+    let .Some(d) = down else { return }
+    let .Some(u) = up else {
+        Rt.cf_release(d)
+        return
+    }
+    for e in [d, u] {
+        Quartz.set_flags(e, 0)
+        // kCGMouseEventClickState
+        Quartz.set_integer_field(e, 1, 1)
+    }
+    for e in [d, u] {
+        Quartz.post(0, e)
+        Rt.cf_release(e)
+    }
+}
+
+priv fn post_scroll(at: Pt, pixels: i32) needs { Quartz, Rt } {
+    let .Some(wheel) = Quartz.scroll_event(0, 0, 1, pixels, 0, 0) else { return }
+    Quartz.set_flags(wheel, 0)
+    Quartz.set_location(wheel, at)
+    Quartz.post(0, wheel)
+    Rt.cf_release(wheel)
+}
+
+/// Command, Control, Option, Shift and Function.
+priv const HOLDING_MODIFIERS: u64 = 0x100000 | 0x40000 | 0x80000 | 0x20000 | 0x800000
+
+pub fn App.show(mut a: App, move f: Frame) needs { Rt, Cocoa, Quartz } {
+    let now = uptime()
+    if now - a.last_update > 0.5 { a.disarm() }
+    a.last_update = now
+    let point = a.gate.accept(f, now, a.bounds)
+    let clear = !a.in_menu && Cocoa.pressed_mouse_buttons(cls("NSEvent")) == 0
+        && (Cocoa.modifier_flags(cls("NSEvent")) & HOLDING_MODIFIERS) == 0
+    // Also mark the first clear frame: a key released between frames held input back until then.
+    if !clear || a.was_held { a.held_until = now }
+    a.was_held = !clear
+    // A wink that started while input was held back never clicks, even if it is reported later.
+    let fresh = match f.onset_age {
+        .Some(age) => f.sent - age > a.held_until
+        .None => false
+    }
+    if clear && a.gate.can_scroll(f, now) {
+        if a.wheel.pixels(f, now, a.bounds) is .Some((at, pixels)) {
+            if Quartz.preflight_post_event_access() { post_scroll(Pt { x: at.x, y: at.y }, pixels) } else { a.disarm() }
+        }
+    } else {
+        a.wheel = VerticalWheel.new()
+    }
+    if point is .Some(p) {
+        if clear && fresh {
+            if Quartz.preflight_post_event_access() { post_click(Pt { x: p.x, y: p.y }) } else { a.disarm() }
+        }
+    }
+    if a.display_live() && !a.gate.live() { a.disarm() }
+    let detail = if f.scroll is .None { "${f.count}" } else { "Scroll" }
+    let title = if f.paused { " Ghost · Paused" } else if a.gate.live() { " LIVE · $detail" } else { " Ghost · $detail" }
+    a.set_item_title(title)
+    let toggle = "${if f.paused { "Resume" } else { "Pause" }}${if a.shortcut { "    ⌃⌥G" } else { "" }}"
+    if a.toggle_title != toggle {
+        set_text(a.toggle_item, toggle)
+        a.toggle_title = toggle
+    }
+    let status = if !f.status.is_empty() { f.status.clone() } else if f.scroll is .None { "Pointer active" } else { "Scroll mode" }
+    if a.signal_title != status {
+        set_text(a.signal, status)
+        a.signal_title = status
+    }
+    a.set_display_frame(.Some(f))
+}
+
+/// "battery", "external" or "" for a Mac without a battery. A charger can add electrical noise.
+pub fn mac_power() -> str needs { Rt, Cocoa, Power } {
+    let .Some(info) = Power.copy_info() else { return "" }
+    let kind = ""
+    let has_battery = false
+    if Power.copy_list(info) is .Some(list) {
+        for i in 0..Cocoa.count(list) {
+            if Power.description(info, Cocoa.at(list, i)) is .Some(d) {
+                if text(Cocoa.lookup(d, ns("Type"))) == "InternalBattery" { has_battery = true }
+            }
+        }
+        kind = text(Power.providing_type(info))
+        Rt.cf_release(list)
+    }
+    Rt.cf_release(info)
+    if !has_battery || kind.is_empty() { return "" }
+    if kind == "Battery Power" { "battery" } else { "external" }
+}
+
+/// Every half second: drop a stale overlay and refresh the charge and connection lines.
+pub fn App.slow_tick(mut a: App) needs { Rt, Cocoa, Power } {
+    if uptime() - a.last_update > 0.5 {
+        a.disarm()
+        a.set_display_frame(.None)
+        a.set_item_title(" Ghost · Wait")
+    }
+    let battery = match a.charge {
+        .Some(c) => "Muse ${c.to_i64()}%${if c <= 10.0 { " · critical" } else if c <= 20.0 { " · low" } else { "" }}"
+        .None => "Muse charge unknown"
+    }
+    let line = match mac_power() {
+        "battery" => "$battery   ·   Mac on battery"
+        "external" => "$battery   ·   Mac on charger"
+        _ => battery
+    }
+    if a.power_title != line {
+        set_text(a.power, line)
+        a.power_title = line
+    }
+    if a.device_title != a.source {
+        set_text(a.device, a.source)
+        a.device_title = a.source.clone()
+    }
+}
+
+pub fn App.change_mode(mut a: App) needs { Rt, Cocoa, Quartz } {
+    if a.gate.live() {
+        a.disarm()
+        return
+    }
+    // A replay plays scripted winks. It must never click or scroll in real apps.
+    if !a.replays.is_empty() {
+        set_text(a.clicks_item, "Clicks and scrolling are off during a replay")
+        return
+    }
+    if !Quartz.preflight_post_event_access() {
+        let os = Cocoa.os_version(Cocoa.process_info(cls("NSProcessInfo")))
+        let pane = if os.major > 27 || (os.major == 27 && os.minor >= 3) { "System & App Protection Override" } else { "Accessibility" }
+        set_text(a.notice, "Allow Muse Pointer in Privacy & Security → $pane, then restart it.")
+        let _ = Quartz.request_post_event_access()
+        set_text(a.clicks_item, "Check permission and enable controls")
+        return
+    }
+    let ready = match a.display_frame() {
+        .Some(f) => f.xy is .Some && !f.paused && f.status.is_empty() && a.shortcut && uptime() - a.last_update < 0.3
+        .None => false
+    }
+    if !ready {
+        set_text(a.clicks_item, if !a.shortcut { "Pause shortcut unavailable" } else { "Finish calibration to enable controls" })
+        return
+    }
+    let count = match a.display_frame() {
+        .Some(f) => f.count
+        .None => 0
+    }
+    a.gate.arm(uptime(), count)
+    a.set_live(true)
+    set_text(a.clicks_item, "Disable clicks and scrolling")
+    set_text(a.notice, "Live. ⌃⌥G stops clicks and scrolling.")
+}
+
+pub fn App.open_test(mut a: App) needs { Rt, Cocoa } {
+    Cocoa.set_released_when_closed(a.test_window, false)
+    set_text(a.test_window, "Muse Pointer · Click test")
+    if a.test_button is .None {
+        let button = Cocoa.button_with_title(cls("NSButton"), ns("Test click · 0"), a.controller, sel("testClick:"))
+        Cocoa.set_frame(button, Rect { x: 32.0, y: 32.0, w: 336.0, h: 136.0 })
+        // NSBezelStyleRegularSquare
+        Cocoa.set_bezel_style(button, 2)
+        Cocoa.set_font(button, Cocoa.digit_font(cls("NSFont"), 23.0, WEIGHT_SEMIBOLD_FONT))
+        Cocoa.add_subview(Cocoa.content_view(a.test_window), button)
+        a.test_button = .Some(button)
+    }
+    Cocoa.center(a.test_window)
+    Cocoa.activate(Cocoa.shared_application(cls("NSApplication")), true)
+    Cocoa.make_key_and_order_front(a.test_window, 0)
+}
+
+priv const WEIGHT_SEMIBOLD_FONT: f64 = 0.3
+
+pub fn App.test_click(mut a: App, sender: Obj) needs { Rt, Cocoa } {
+    a.test_count += 1
+    set_text(sender, "Test click · ${a.test_count}")
+}
+
+pub fn App.toggle(mut a: App) needs { Rt, Cocoa } {
+    a.disarm()
+    if !a.engines.is_empty() { a.engines[0].toggle_pause(a.stream, uptime()) }
+}
+
+pub fn App.calibrate(mut a: App) needs { Rt, Cocoa } {
+    a.disarm()
+    if !a.engines.is_empty() { a.engines[0].calibrate(a.stream, uptime()) }
+}
+
+pub fn App.clicks_only(mut a: App) needs { Rt, Cocoa } {
+    a.disarm()
+    if !a.engines.is_empty() { a.engines[0].use_clicks_only(a.stream, uptime()) }
+}
+
+// Setup
+
+priv fn info_item(menu: Obj) -> Obj needs { Rt, Cocoa } {
+    let item = Cocoa.new(cls("NSMenuItem"))
+    Cocoa.set_enabled(item, false)
+    Cocoa.add_item(menu, item)
+    item
+}
+
+priv fn action_item(menu: Obj, title: str, action: str, key: str, target: Obj) -> Obj needs { Rt, Cocoa } {
+    let item = Cocoa.add_item_titled(menu, ns(title), sel(action).raw, ns(key))
+    Cocoa.set_target(item, target)
+    item
+}
+
+priv fn note_item(menu: Obj, title: str) needs { Rt, Cocoa } {
+    let item = Cocoa.add_item_titled(menu, ns(title), 0, ns(""))
+    Cocoa.set_enabled(item, false)
+}
+
+priv fn separator(menu: Obj) needs { Rt, Cocoa } { Cocoa.add_item(menu, Cocoa.separator_item(cls("NSMenuItem"))) }
+
+/// The handles of the menu items the app updates.
+@derive(Copy)
+priv struct MenuItems { device: Obj, power: Obj, signal: Obj, notice: Obj, toggle: Obj, clicks: Obj }
+
+priv fn build_menu(item: Obj, controller: Obj) -> MenuItems needs { Rt, Cocoa } {
+    let button = Cocoa.button(item)
+    Cocoa.set_image(button, Cocoa.symbol_image(cls("NSImage"), ns("dot.scope"), ns("Muse Pointer")))
+    // NSImageLeading
+    Cocoa.set_image_position(button, 7)
+    Cocoa.set_title(button, ns(" Ghost"))
+    let menu = Cocoa.new(cls("NSMenu"))
+    Cocoa.set_delegate(menu, controller)
+    Cocoa.set_autoenables_items(menu, false)
+    let device = info_item(menu)
+    let power = info_item(menu)
+    let signal = info_item(menu)
+    let notice = info_item(menu)
+    separator(menu)
+    let clicks = action_item(menu, "Enable clicks and scrolling", "changeMode:", "", controller)
+    note_item(menu, "A wink can click or scroll in any app.")
+    let _ = action_item(menu, "Open click test", "openTest:", "", controller)
+    separator(menu)
+    let toggle = Cocoa.new(cls("NSMenuItem"))
+    Cocoa.set_target(toggle, controller)
+    Cocoa.set_action(toggle, sel("toggle:"))
+    Cocoa.add_item(menu, toggle)
+    let _ = action_item(menu, "Calibrate again", "calibrate:", "", controller)
+    let _ = action_item(menu, "Clicks only (skip the scroll eye)", "clickOnly:", "", controller)
+    note_item(menu, "Shake your head “no” to recenter.")
+    separator(menu)
+    let _ = action_item(menu, "Quit Muse Pointer", "quit:", "q", controller)
+    Cocoa.set_menu(item, menu)
+    MenuItems { device, power, signal, notice, toggle, clicks }
+}
+
+/// Control-Option-G pauses and resumes. Returns whether macOS took the shortcut.
+priv fn install_shortcut(app: u64) -> bool needs { Carbon, Callbacks } {
+    let target = Carbon.application_target()
+    // kEventClassKeyboard, kEventHotKeyPressed
+    let spec = EventTypeSpec { class: 0x6B657962, kind: 5 }
+    if Carbon.install_handler(target, Callbacks.hot_key(), 1, spec, app, 0) != 0 { return false }
+    let hot_key: u64 = 0
+    // kVK_ANSI_G with controlKey | optionKey, signature "MUSE"
+    Carbon.register_hot_key(5, 0x1000 | 0x0800, HotKeyId { signature: 0x4D555345, id: 1 }, target, 0, mut hot_key) == 0
+}
+
+/// Reads `--replay FILE` from the command line. `.None` without the flag; a recording with no
+/// packets list means the file could not be read.
+priv fn replay_argument() -> Option<Result<Recording, BadRecording>> needs { std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if args[i] == "--replay" && i + 1 < args.len() {
+            let data = std.sys.Fs.read(args[i + 1]) catch { std.sys.IoError { .. } => return .Some(.Err(BadRecording {})) }
+            return .Some(try Recording.parse(data))
+        }
+    }
+    .None
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs } {
+    provide { Rt, Cocoa, Carbon, Quartz, Power, Bluetooth, Callbacks } {
+        let application = Cocoa.shared_application(cls("NSApplication"))
+        // NSApplicationActivationPolicyAccessory
+        let _ = Cocoa.set_activation_policy(application, 1)
+        define_classes()
+        let controller = Cocoa.new(cls(CONTROLLER))
+        Cocoa.set_delegate(application, controller)
+
+        let display = match std.hot.try_box_new<DisplayState>(DisplayState { frame: .None, live: false, has_shortcut: false }) {
+            .Ok(h) => h
+            .Err(_) => return
+        }
+        // Borderless and non-activating.
+        let panel = Cocoa.init_window(Cocoa.alloc(cls("NSPanel")), Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, 0 | 128, 2, false)
+        let view = Cocoa.init_frame(Cocoa.alloc(cls(DISPLAY)), Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+        set_state_of(view, DISPLAY, display)
+        Cocoa.set_opaque(panel, false)
+        Cocoa.set_background_color(panel, Cocoa.clear_color(cls("NSColor")))
+        Cocoa.set_has_shadow(panel, false)
+        Cocoa.set_ignores_mouse_events(panel, true)
+        Cocoa.set_hides_on_deactivate(panel, false)
+        // NSStatusWindowLevel
+        Cocoa.set_level(panel, 25)
+        // canJoinAllSpaces, fullScreenAuxiliary, ignoresCycle, stationary
+        Cocoa.set_collection_behavior(panel, 1 | 256 | 64 | 16)
+        Cocoa.set_content_view(panel, view)
+
+        let item = Cocoa.status_item(Cocoa.system_status_bar(cls("NSStatusBar")), -1.0)
+        let items = build_menu(item, controller)
+        // Titled and closable, deferred.
+        let test_window = Cocoa.init_window(Cocoa.alloc(cls("NSWindow")), Rect { x: 0.0, y: 0.0, w: 400.0, h: 200.0 }, 1 | 2, 2, true)
+
+        let state = App {
+            stream: MuseStream.new(),
+            engines: [],
+            links: [],
+            replays: [],
+            controller,
+            panel,
+            view,
+            display,
+            item,
+            device: items.device,
+            power: items.power,
+            signal: items.signal,
+            notice: items.notice,
+            toggle_item: items.toggle,
+            clicks_item: items.clicks,
+            test_window,
+            test_button: .None,
+            test_count: 0,
+            shortcut: false,
+            gate: ClickGate.new(),
+            wheel: VerticalWheel.new(),
+            in_menu: false,
+            held_until: std.f64.NEG_INFINITY,
+            was_held: false,
+            last_update: uptime(),
+            charge: .None,
+            source: "",
+            bounds: Bounds { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            item_title: " Ghost",
+            toggle_title: "",
+            signal_title: "",
+            power_title: "",
+            device_title: "",
+        }
+        let handle = match std.hot.try_box_new<App>(move state) {
+            .Ok(h) => h
+            .Err(_) => return
+        }
+        set_state_of(controller, CONTROLLER, handle)
+
+        let shortcut = install_shortcut(handle)
+        let _ = std.hot.try_with_box_mut<DisplayState, ()>(display, |mut d: DisplayState| { d.has_shortcut = shortcut })
+        Cocoa.order_front_regardless(panel)
+        Cocoa.observe(Cocoa.default_center(cls("NSNotificationCenter")), controller, sel("resize:"), ns("NSApplicationDidChangeScreenParametersNotification"), 0)
+
+        let replay = replay_argument()
+        let central: Option<Obj> = if replay is .None {
+            .Some(Bluetooth.init_central(Cocoa.alloc(cls("CBCentralManager")), controller, 0))
+        } else {
+            .None
+        }
+        let _ = std.hot.try_with_box_mut<App, ()>(handle, |mut a: App| {
+            a.shortcut = shortcut
+            match replay {
+                .Some(.Ok(recording)) => {
+                    a.replays.push(Replay { recording: recording.clone(), start: 0.0, next: 0 })
+                    a.replays[0].play(mut a.stream, uptime())
+                }
+                .Some(.Err(_)) => set_text(a.notice, "Cannot read the replay file.")
+                .None => if central is .Some(c) { a.links.push(MuseLink.new(c)) }
+            }
+            a.resize()
+        })
+        schedule(controller, "tick:", 0.02)
+        schedule(controller, "slowTick:", 0.5)
+        schedule(controller, "linkTick:", 0.05)
+        schedule(controller, "replayTick:", 0.005)
+        Cocoa.run(application)
+    }
+}
