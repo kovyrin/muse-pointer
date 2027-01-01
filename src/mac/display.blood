@@ -1,0 +1,150 @@
+/// The click-through layer over the main display: pointer, wink ring, scroll arrows and prompts.
+namespace muse_pointer
+
+/// What the overlay draws. Lives in its own box so drawing never waits on the controller.
+pub struct DisplayState {
+    pub frame: Option<Frame>
+    pub live: bool
+    pub has_shortcut: bool
+}
+
+/// The part of the overlay a change makes stale.
+pub enum Invalidation { Nothing, Everything, Areas { rects: Vec<Rect> } }
+
+/// Replaces the frame and returns what to redraw: everything when the prompt or pause changes,
+/// otherwise the areas around the old and new pointer and ring.
+pub fn DisplayState.show(mut d: DisplayState, move frame: Option<Frame>) -> Invalidation {
+    let old_status = match d.frame {
+        .Some(f) => Option<str>.Some(f.status.clone())
+        .None => Option<str>.None
+    }
+    let new_status = match frame {
+        .Some(f) => Option<str>.Some(f.status.clone())
+        .None => Option<str>.None
+    }
+    let old_paused = match d.frame {
+        .Some(f) => Option<bool>.Some(f.paused)
+        .None => Option<bool>.None
+    }
+    let new_paused = match frame {
+        .Some(f) => Option<bool>.Some(f.paused)
+        .None => Option<bool>.None
+    }
+    let points: Vec<Point> = []
+    for f in [d.frame.clone(), frame.clone()] {
+        if f is .Some(g) {
+            if g.xy is .Some(p) { points.push(p) }
+            if g.ring is .Some(p) { points.push(p) }
+        }
+    }
+    d.frame = move frame
+    if old_status != new_status || old_paused != new_paused { return Invalidation.Everything }
+    let rects: Vec<Rect> = []
+    for p in points { rects.push(Rect { x: p.x - 70.0, y: p.y - 44.0, w: 140.0, h: 88.0 }) }
+    Invalidation.Areas(rects)
+}
+
+/// Sets whether live controls are on; a change redraws everything.
+pub fn DisplayState.set_live(mut d: DisplayState, live: bool) -> Invalidation {
+    if d.live == live { return Invalidation.Nothing }
+    d.live = live
+    Invalidation.Everything
+}
+
+priv fn slate(alpha: f64) -> Obj needs { Rt, Cocoa } { Cocoa.srgb(cls("NSColor"), 0.075, 0.18, 0.23, alpha) }
+priv fn teal() -> Obj needs { Rt, Cocoa } { Cocoa.srgb(cls("NSColor"), 0.16, 0.94, 0.81, 1.0) }
+priv fn gold(alpha: f64) -> Obj needs { Rt, Cocoa } { Cocoa.srgb(cls("NSColor"), 1.0, 0.79, 0.33, alpha) }
+
+priv const WEIGHT_REGULAR: f64 = 0.0
+priv const WEIGHT_SEMIBOLD: f64 = 0.3
+priv const WEIGHT_BOLD: f64 = 0.4
+
+/// An outlined circle of line `width`, or a filled one when `width` is 0.
+priv fn circle(p: Point, radius: f64, color: Obj, width: f64) needs { Rt, Cocoa } {
+    let path = Cocoa.oval(cls("NSBezierPath"), Rect { x: p.x - radius, y: p.y - radius, w: radius * 2.0, h: radius * 2.0 })
+    Cocoa.set_color(color)
+    if width == 0.0 {
+        Cocoa.fill(path)
+    } else {
+        Cocoa.set_line_width(path, width)
+        Cocoa.stroke(path)
+    }
+}
+
+priv fn attributed(s: str, size: f64, weight: f64, color: Obj) -> Obj needs { Rt, Cocoa } {
+    let attributes = Cocoa.new(cls("NSMutableDictionary"))
+    Cocoa.put(attributes, Cocoa.system_font(cls("NSFont"), size, weight), ns("NSFont"))
+    Cocoa.put(attributes, color, ns("NSColor"))
+    Cocoa.init_attributed(Cocoa.alloc(cls("NSAttributedString")), ns(s), attributes)
+}
+
+/// Text centered horizontally in `width`, with its top at `y`.
+priv fn label(s: str, y: f64, width: f64, size: f64, weight: f64, color: Obj) needs { Rt, Cocoa } {
+    let a = attributed(s, size, weight, color)
+    Cocoa.draw_at(a, Pt { x: (width - Cocoa.size(a).x) / 2.0, y })
+}
+
+/// Draws the overlay into `bounds` of the flipped view.
+pub fn DisplayState.draw(d: DisplayState, bounds: Rect) needs { Rt, Cocoa } {
+    Cocoa.set_fill(Cocoa.clear_color(cls("NSColor")))
+    Cocoa.fill_rect(bounds, 1)
+    let .Some(f) = d.frame else { return }
+    if f.paused { return }
+    if f.ring is .Some(ring) {
+        if f.age is .Some(age) {
+            let t = fmin(1.0, age / 0.65)
+            let r = 14.0 + 23.0 * (1.0 - std.f64.pow(1.0 - t, 3.0))
+            circle(ring, r, slate(1.0 - t * t), 5.0)
+            circle(ring, r, gold(1.0 - t * t), 3.0)
+        }
+    }
+    if f.xy is .Some(xy) {
+        match f.scroll {
+            .Some(speed) => {
+                for sign in [-1.0f64, 1.0f64] {
+                    let chevron = Cocoa.path(cls("NSBezierPath"))
+                    Cocoa.move_to(chevron, Pt { x: xy.x - 7.0, y: xy.y + sign * 8.0 })
+                    Cocoa.line_to(chevron, Pt { x: xy.x, y: xy.y + sign * 15.0 })
+                    Cocoa.line_to(chevron, Pt { x: xy.x + 7.0, y: xy.y + sign * 8.0 })
+                    Cocoa.set_line_cap(chevron, 1)
+                    Cocoa.set_line_join(chevron, 1)
+                    Cocoa.set_line_width(chevron, 7.0)
+                    Cocoa.set_stroke(slate(1.0))
+                    Cocoa.stroke(chevron)
+                    Cocoa.set_line_width(chevron, 3.5)
+                    Cocoa.set_stroke(if sign * speed < 0.0 { gold(1.0) } else { teal() })
+                    Cocoa.stroke(chevron)
+                }
+            }
+            .None => {
+                circle(xy, 11.0, Cocoa.white_color(cls("NSColor")), 6.0)
+                circle(xy, 11.0, slate(1.0), 4.5)
+                circle(xy, 11.0, teal(), 2.5)
+            }
+        }
+        circle(xy, 3.8, slate(1.0), 0.0)
+        circle(xy, 2.2, teal(), 0.0)
+        if d.live {
+            let x = if xy.x > bounds.w - 65.0 { xy.x - 60.0 } else { xy.x + 16.0 }
+            let y = fmin(fmax(3.0, xy.y - 10.0), bounds.h - 23.0)
+            let tag = Cocoa.rounded(cls("NSBezierPath"), Rect { x, y, w: 43.0, h: 20.0 }, 5.0, 5.0)
+            Cocoa.set_fill(Cocoa.srgb(cls("NSColor"), 0.65, 0.12, 0.16, 1.0))
+            Cocoa.fill(tag)
+            Cocoa.set_stroke(Cocoa.white_color(cls("NSColor")))
+            Cocoa.stroke(tag)
+            Cocoa.draw_at(attributed("LIVE", 11.0, WEIGHT_BOLD, Cocoa.white_color(cls("NSColor"))), Pt { x: x + 8.0, y: y + 3.0 })
+        }
+    }
+    if !f.status.is_empty() {
+        let top = fmax(55.0, std.f64.round(bounds.h * 0.31) - 52.0)
+        let box = Rect { x: bounds.w / 2.0 - 228.0, y: top, w: 456.0, h: 104.0 }
+        Cocoa.set_fill(slate(1.0))
+        Cocoa.fill(Cocoa.rounded(cls("NSBezierPath"), box, 17.0, 17.0))
+        let mode = if d.live { "Live controls" } else { "Ghost mode" }
+        label("Muse Pointer   ·   $mode", top + 13.0, bounds.w, 13.0, WEIGHT_SEMIBOLD, teal())
+        label(f.status, top + 36.0, bounds.w, 19.0, WEIGHT_SEMIBOLD, Cocoa.white_color(cls("NSColor")))
+        let pause = if d.has_shortcut { "⌃⌥G   Pause" } else { "Pause in the menu" }
+        let effect = if d.live { "Clicks paused" } else { "No clicks or scrolling" }
+        label("$effect    ·    $pause", top + 71.0, bounds.w, 13.0, WEIGHT_REGULAR, Cocoa.white(cls("NSColor"), 0.88, 1.0))
+    }
+}

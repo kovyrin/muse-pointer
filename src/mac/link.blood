@@ -1,0 +1,399 @@
+/// The CoreBluetooth link: finds the first Muse in range, streams its EEG, motion and battery
+/// packets into a `MuseStream`, keeps the stream alive and reconnects after a drop.
+/// Runs on the main queue.
+namespace muse_pointer
+
+/// The characteristics a Muse 2 must have: four EEG channels and both motion sensors.
+/// Battery reports are optional.
+pub fn required_uuids() -> Vec<str> {
+    let list = eeg_uuids()
+    list.push(ACCELEROMETER_UUID.clone())
+    list.push(GYROSCOPE_UUID.clone())
+    list
+}
+
+/// Whether notifications from `uuid` carry data the app reads.
+pub fn routed(uuid: str) -> bool {
+    uuid == ACCELEROMETER_UUID || uuid == GYROSCOPE_UUID || uuid == TELEMETRY_UUID || eeg_uuids().contains(uuid)
+}
+
+/// Work the link does later, once its attempt number still matches.
+@derive(Copy, Eq)
+pub enum LinkTimer {
+    /// CoreBluetooth never times out a connection. Give the whole setup 20 seconds.
+    ConnectTimeout
+    /// Stop waiting for CoreBluetooth to confirm a disconnect we asked for.
+    CancelTimeout
+    Retry
+}
+
+@derive(Copy)
+pub struct Deadline { pub at: f64, pub attempt: u64, pub kind: LinkTimer }
+
+pub struct Found { pub uuid: str, pub characteristic: Obj }
+
+pub struct MuseLink {
+    pub central: Obj
+    pub peripheral: Option<Obj>
+    pub control: Option<Obj>
+    pub found: Vec<Found>
+    pub subscribed: Vec<str>
+    /// Increases with every attempt so late callbacks and delayed retries from an old one do nothing.
+    pub attempt: u64
+    pub connecting: bool
+    pub streaming: bool
+    /// Waiting for CoreBluetooth to confirm a disconnect we asked for, before the next attempt.
+    pub cancelling: bool
+    pub stopped: bool
+    /// Control commands wait here until CoreBluetooth can take a write without response.
+    pub outbox: Vec<Vec<u8>>
+    pub last_eeg: f64
+    pub last_keepalive: f64
+    pub connected_at: f64
+    pub failures: u64
+    pub deadlines: Vec<Deadline>
+    /// A short description for the menu, such as "Muse-1A2B · connected".
+    pub status: str
+}
+
+pub fn MuseLink.new(central: Obj) -> MuseLink {
+    MuseLink {
+        central,
+        peripheral: .None,
+        control: .None,
+        found: [],
+        subscribed: [],
+        attempt: 0,
+        connecting: false,
+        streaming: false,
+        cancelling: false,
+        stopped: false,
+        outbox: [],
+        last_eeg: 0.0,
+        last_keepalive: 0.0,
+        connected_at: 0.0,
+        failures: 0,
+        deadlines: [],
+        status: "Starting Bluetooth…",
+    }
+}
+
+priv fn MuseLink.after(mut l: MuseLink, seconds: f64, kind: LinkTimer, now: f64) {
+    l.deadlines.push(Deadline { at: now + seconds, attempt: l.attempt, kind })
+}
+
+priv fn MuseLink.forget_characteristics(mut l: MuseLink) needs { Rt } {
+    for f in l.found { Rt.release(f.characteristic) }
+    l.found.clear()
+}
+
+priv fn MuseLink.set_peripheral(mut l: MuseLink, p: Option<Obj>) needs { Rt } {
+    if l.peripheral is .Some(old) { Rt.release(old) }
+    l.peripheral = match p {
+        .Some(o) => .Some(Rt.retain(o))
+        .None => .None
+    }
+}
+
+priv fn MuseLink.peripheral_name(l: MuseLink) -> str needs { Cocoa, Bluetooth } {
+    match l.peripheral {
+        .Some(p) => {
+            let name = text(Bluetooth.name(p))
+            if name.is_empty() { "Muse" } else { name }
+        }
+        .None => "Muse"
+    }
+}
+
+/// Halt the stream and disconnect.
+pub fn MuseLink.stop(mut l: MuseLink) needs { Rt, Cocoa, Bluetooth } {
+    l.stopped = true
+    l.attempt += 1
+    l.deadlines.clear()
+    if l.peripheral is .Some(p) {
+        if l.control is .Some(c) {
+            if l.streaming { Bluetooth.write(p, Cocoa.data(cls("NSData"), command("h")), c, 1) }
+        }
+        Bluetooth.cancel(l.central, p)
+    }
+}
+
+// Manager state
+
+pub fn MuseLink.did_update_state(mut l: MuseLink, mut stream: MuseStream) needs { Rt, Cocoa, Bluetooth } {
+    // Anything other than powered on invalidates the peripheral and pending work.
+    l.attempt += 1
+    l.deadlines.clear()
+    if l.connecting || l.streaming { stream.end_connection("Bluetooth is unavailable.") }
+    l.connecting = false
+    l.streaming = false
+    l.cancelling = false
+    l.outbox.clear()
+    l.set_peripheral(.None)
+    l.control = .None
+    match Bluetooth.state(l.central) {
+        5 => {
+            l.status = "Searching for a Muse…"
+            Bluetooth.scan(l.central, 0, 0)
+        }
+        3 => l.fail(mut stream, "Allow Bluetooth for Muse Pointer in System Settings.")
+        4 => l.fail(mut stream, "Turn on Bluetooth.")
+        2 => l.fail(mut stream, "This Mac has no Bluetooth LE.")
+        _ => l.fail(mut stream, "Waiting for Bluetooth…")
+    }
+}
+
+pub fn MuseLink.did_discover(mut l: MuseLink, mut stream: MuseStream, peripheral: Obj, advertisement: Obj, now: f64, delegate: Obj) needs { Rt, Cocoa, Bluetooth } {
+    let name = text(Bluetooth.name(peripheral))
+    if name.is_empty() { name = text(Cocoa.lookup(advertisement, ns("kCBAdvDataLocalName"))) }
+    if l.peripheral is .Some || l.stopped || !name.starts_with("Muse") { return }
+    Bluetooth.stop_scan(l.central)
+    l.set_peripheral(.Some(peripheral))
+    Bluetooth.set_delegate(peripheral, delegate)
+    l.connect(mut stream, now)
+}
+
+// One attempt
+
+priv fn MuseLink.connect(mut l: MuseLink, mut stream: MuseStream, now: f64) needs { Rt, Cocoa, Bluetooth } {
+    let .Some(peripheral) = l.peripheral else { return }
+    if Bluetooth.state(l.central) != 5 || l.stopped { return }
+    l.attempt += 1
+    l.connecting = true
+    l.streaming = false
+    l.cancelling = false
+    l.outbox.clear()
+    l.control = .None
+    l.forget_characteristics()
+    l.subscribed.clear()
+    l.status = "Connecting to ${l.peripheral_name()}…"
+    stream.begin_connection()
+    Bluetooth.connect(l.central, peripheral, 0)
+    l.after(20.0, LinkTimer.ConnectTimeout, now)
+}
+
+/// Callbacks can still arrive for a peripheral from an earlier attempt.
+pub fn MuseLink.is_current(l: MuseLink, peripheral: Obj) -> bool {
+    match l.peripheral {
+        .Some(p) => p.same(peripheral)
+        .None => false
+    }
+}
+
+pub fn MuseLink.did_connect(mut l: MuseLink, peripheral: Obj) needs { Bluetooth } {
+    if !l.connecting || !l.is_current(peripheral) { return }
+    Bluetooth.discover_services(peripheral, 0)
+}
+
+pub fn MuseLink.did_discover_services(mut l: MuseLink, mut stream: MuseStream, peripheral: Obj, error: Option<Obj>, now: f64) needs { Rt, Cocoa, Bluetooth } {
+    if !l.connecting || !l.is_current(peripheral) { return }
+    let services = Bluetooth.services(peripheral)
+    if error is .Some(e) {
+        return l.abort(mut stream, "Service discovery failed: ${text(.Some(Cocoa.localized_description(e)))}", now)
+    }
+    let count = match services {
+        .Some(s) => Cocoa.count(s)
+        .None => 0
+    }
+    if count == 0 { return l.abort(mut stream, "The Muse reported no services.", now) }
+    let .Some(list) = services else { return }
+    for i in 0..count { Bluetooth.discover_characteristics(peripheral, 0, Cocoa.at(list, i)) }
+}
+
+priv fn MuseLink.lookup(l: MuseLink, uuid: str) -> Option<Obj> {
+    for f in l.found {
+        if f.uuid == uuid { return .Some(f.characteristic) }
+    }
+    .None
+}
+
+pub fn MuseLink.did_discover_characteristics(mut l: MuseLink, mut stream: MuseStream, peripheral: Obj, service: Obj, error: Option<Obj>, now: f64) needs { Rt, Cocoa, Bluetooth } {
+    if !l.connecting || !l.is_current(peripheral) || error is .Some { return }
+    if Bluetooth.characteristics(service) is .Some(list) {
+        for i in 0..Cocoa.count(list) {
+            let c = Cocoa.at(list, i)
+            let uuid = text(.Some(Bluetooth.uuid_string(Bluetooth.uuid(c))))
+            let kept = Rt.retain(c)
+            let replaced = false
+            for j in 0..l.found.len() {
+                if l.found[j].uuid == uuid {
+                    Rt.release(l.found[j].characteristic)
+                    l.found[j] = Found { uuid: uuid.clone(), characteristic: kept }
+                    replaced = true
+                }
+            }
+            if !replaced { l.found.push(Found { uuid: uuid.clone(), characteristic: kept }) }
+        }
+    }
+    // Services can report in any order. Wait until every one has its characteristics.
+    if Bluetooth.services(peripheral) is .Some(services) {
+        for i in 0..Cocoa.count(services) {
+            if Bluetooth.characteristics(Cocoa.at(services, i)) is .None { return }
+        }
+    }
+    if l.control is .Some { return }
+    let .Some(control) = l.lookup(CONTROL_UUID) else { return l.abort(mut stream, "This device does not look like a Muse 2.", now) }
+    for uuid in required_uuids() {
+        if l.lookup(uuid) is .None { return l.abort(mut stream, "This device does not look like a Muse 2.", now) }
+    }
+    l.control = .Some(control)
+    // Halt, then select preset p21: four EEG channels and motion, no extra electrode.
+    l.send("h")
+    l.send("p21")
+    for f in l.found {
+        if routed(f.uuid) { Bluetooth.set_notify(peripheral, true, f.characteristic) }
+    }
+}
+
+pub fn MuseLink.did_update_notification_state(mut l: MuseLink, mut stream: MuseStream, peripheral: Obj, characteristic: Obj, error: Option<Obj>, now: f64) needs { Rt, Cocoa, Bluetooth } {
+    if !l.connecting || !l.is_current(peripheral) { return }
+    let uuid = text(.Some(Bluetooth.uuid_string(Bluetooth.uuid(characteristic))))
+    if !required_uuids().contains(uuid) { return }
+    let .Some(known) = l.lookup(uuid) else { return }
+    if !known.same(characteristic) { return }
+    if error is .Some(e) {
+        return l.abort(mut stream, "Subscription failed: ${text(.Some(Cocoa.localized_description(e)))}", now)
+    }
+    if !l.subscribed.contains(uuid) { l.subscribed.push(uuid.clone()) }
+    if l.subscribed.len() != required_uuids().len() || l.control is .None { return }
+    // Start streaming only after every required subscription is confirmed.
+    l.send("d")
+    l.send("k")
+    l.last_eeg = now
+    l.last_keepalive = now
+    l.connected_at = now
+    l.connecting = false
+    l.streaming = true
+    stream.state = StreamState.Stream
+    stream.error = ""
+    l.status = "${l.peripheral_name()} · connected"
+}
+
+pub fn MuseLink.did_update_value(mut l: MuseLink, mut stream: MuseStream, peripheral: Obj, characteristic: Obj, error: Option<Obj>, now: f64) needs { Cocoa, Bluetooth } {
+    if !l.streaming || !l.is_current(peripheral) || error is .Some { return }
+    let uuid = text(.Some(Bluetooth.uuid_string(Bluetooth.uuid(characteristic))))
+    let .Some(known) = l.lookup(uuid) else { return }
+    if !known.same(characteristic) { return }
+    let .Some(data) = Bluetooth.value(characteristic) else { return }
+    let payload = bytes_of(data)
+    let eeg = eeg_uuids()
+    for channel in 0..4 {
+        if eeg[channel] == uuid {
+            l.last_eeg = now
+            stream.eeg(channel.to_i64(), payload, now)
+            return
+        }
+    }
+    if uuid == ACCELEROMETER_UUID {
+        stream.accel(payload, now)
+    } else if uuid == GYROSCOPE_UUID {
+        stream.gyro(payload, now)
+    } else if uuid == TELEMETRY_UUID {
+        stream.telemetry(payload, now)
+    }
+}
+
+/// Every 50 ms: send the keep-alive every 2 s, drop the connection after 10 s without EEG, and run
+/// the timers that are due.
+pub fn MuseLink.poll(mut l: MuseLink, mut stream: MuseStream, now: f64) needs { Rt, Cocoa, Bluetooth } {
+    if l.streaming {
+        if now - l.last_eeg > 10.0 {
+            l.abort(mut stream, "No EEG packets for 10 seconds.", now)
+        } else if now - l.last_keepalive >= 2.0 {
+            l.send("k")
+            l.last_keepalive = now
+        }
+    }
+    let due: Vec<Deadline> = []
+    let later: Vec<Deadline> = []
+    for d in l.deadlines {
+        if d.at <= now { due.push(d) } else { later.push(d) }
+    }
+    l.deadlines = move later
+    for d in due {
+        if d.attempt != l.attempt { continue }
+        match d.kind {
+            .ConnectTimeout => if l.connecting { l.abort(mut stream, "The Muse did not respond.", now) }
+            .CancelTimeout => if l.cancelling {
+                l.cancelling = false
+                l.schedule_retry(now)
+            }
+            .Retry => l.connect(mut stream, now)
+        }
+    }
+}
+
+pub fn MuseLink.did_end(mut l: MuseLink, mut stream: MuseStream, peripheral: Obj, error: Option<Obj>, fallback: str, now: f64) needs { Rt, Cocoa, Bluetooth } {
+    if !l.is_current(peripheral) { return }
+    let reason = match error {
+        .Some(e) => text(.Some(Cocoa.localized_description(e)))
+        .None => fallback.clone()
+    }
+    if l.cancelling {
+        l.cancelling = false
+        l.schedule_retry(now)
+    } else if l.end(mut stream, reason, now) {
+        l.schedule_retry(now)
+    }
+}
+
+/// End this attempt on our side. The next one starts after CoreBluetooth confirms the disconnect,
+/// or after two seconds if it never does, as with a connection that was still pending.
+priv fn MuseLink.abort(mut l: MuseLink, mut stream: MuseStream, reason: str, now: f64) needs { Rt, Cocoa, Bluetooth } {
+    let .Some(peripheral) = l.peripheral else { return }
+    if !l.end(mut stream, reason, now) { return }
+    l.cancelling = true
+    Bluetooth.cancel(l.central, peripheral)
+    l.after(2.0, LinkTimer.CancelTimeout, now)
+}
+
+/// Tear down the current attempt. Returns false if it already ended.
+priv fn MuseLink.end(mut l: MuseLink, mut stream: MuseStream, reason: str, now: f64) -> bool {
+    if !(l.connecting || l.streaming) || l.stopped { return false }
+    l.connecting = false
+    l.streaming = false
+    l.control = .None
+    l.outbox.clear()
+    stream.end_connection(reason)
+    if l.connected_at > 0.0 && now - l.connected_at >= 30.0 { l.failures = 0 }
+    l.connected_at = 0.0
+    l.failures += 1
+    true
+}
+
+/// Seconds to wait before retry number `failures`: 1, 2, 4, 8, then 10.
+pub fn retry_delay(failures: u64) -> f64 {
+    let steps = if failures == 0 { 0 } else { std.num.min(failures - 1, 4) }
+    fmin(std.f64.pow(2.0, steps.to_f64()), 10.0)
+}
+
+priv fn MuseLink.schedule_retry(mut l: MuseLink, now: f64) {
+    let delay = retry_delay(l.failures)
+    l.status = "Muse offline · retry in ${delay.to_i64()} s"
+    l.after(delay, LinkTimer.Retry, now)
+}
+
+priv fn MuseLink.fail(mut l: MuseLink, mut stream: MuseStream, message: str) {
+    l.status = message.clone()
+    stream.error = message.clone()
+}
+
+priv fn MuseLink.send(mut l: MuseLink, text: str) needs { Rt, Cocoa, Bluetooth } {
+    l.outbox.push(command(text))
+    l.flush()
+}
+
+pub fn MuseLink.flush(mut l: MuseLink) needs { Rt, Cocoa, Bluetooth } {
+    let .Some(peripheral) = l.peripheral else { return }
+    let .Some(control) = l.control else { return }
+    let sent: u64 = 0
+    while sent < l.outbox.len() && Bluetooth.can_send(peripheral) {
+        Bluetooth.write(peripheral, Cocoa.data(cls("NSData"), l.outbox[sent]), control, 1)
+        sent += 1
+    }
+    drop_front(mut l.outbox, sent)
+}
+
+pub fn MuseLink.ready_to_send(mut l: MuseLink, peripheral: Obj) needs { Rt, Cocoa, Bluetooth } {
+    if l.is_current(peripheral) { l.flush() }
+}

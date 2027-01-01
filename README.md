@@ -3,8 +3,8 @@
 Control your Mac hands-free with a Muse 2 headband. Turn your head to move a pointer, wink to click,
 and wink with the other eye to scroll by nodding.
 
-Muse Pointer is a small menu-bar app written in Swift. It talks to the headband over Bluetooth and
-needs nothing else: no Muse app, no Python, no recordings on disk.
+Muse Pointer is a small menu-bar app written in [Blood](https://blood-lang.org). It talks to the
+headband over Bluetooth and needs nothing else: no Muse app, no Python, no recordings on disk.
 
 **It does not read your mind.** The pointer follows the headband's gyroscope. Winks show up on the
 forehead electrodes because eye movements and the muscles around the eyes produce much larger
@@ -29,7 +29,8 @@ voltages than brain activity. That is exactly why they work as a switch.
 
 ## Build
 
-You need macOS 13 or later and the Xcode command line tools.
+You need macOS 15 or later on Apple silicon, the Xcode command line tools and
+[Blood](https://github.com/anomalyco/blood#install) 0.0.30.
 
 ```sh
 ./scripts/build-app.sh
@@ -37,7 +38,7 @@ open "build/Muse Pointer.app"
 ```
 
 The script builds a release binary, wraps it in an app bundle and signs it ad hoc for your Mac.
-Run the tests with `swift test`.
+Run the tests with `blood test src/` from the repository root.
 
 ## Use
 
@@ -73,7 +74,7 @@ while you get used to it.
 The repository includes a 26-second synthetic session used by the tests. Replay it through the app:
 
 ```sh
-"build/Muse Pointer.app/Contents/MacOS/MusePointer" --replay Tests/MusePointerCoreTests/Fixtures/session.json
+"build/Muse Pointer.app/Contents/MacOS/MusePointer" --replay tests/fixtures/session.json
 ```
 
 It calibrates both eyes, clicks, scrolls and recenters, in a loop. Live clicks and scrolling stay off
@@ -90,9 +91,10 @@ during a replay.
 
 | Path | Contents |
 | --- | --- |
-| `Sources/MusePointerCore` | Muse packet decoding, head tracking, wink detection, the engine and the click gate |
-| `Sources/MusePointer` | The menu-bar app: CoreBluetooth link, overlay, clicks and scrolling |
-| `Tests/MusePointerCoreTests` | A frame-by-frame replay test and click gate tests |
+| `src/*.blood` | Muse packet decoding, head tracking, wink detection, the engine and the click gate |
+| `src/mac/` | The menu-bar app: Apple framework bindings, CoreBluetooth link, overlay, clicks and scrolling |
+| `src/*_tests.blood` | A frame-by-frame replay test, the lost-packet test and click gate tests |
+| `tests/fixtures/session.json` | The scripted session the replay tests and `--replay` use |
 
 ## License
 

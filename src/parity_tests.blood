@@ -1,0 +1,182 @@
+/// `tests/fixtures/session.json` holds a scripted synthetic session: raw Muse 2 packets and the
+/// frames the original Python implementation produced from them, 50 times a second. The session
+/// calibrates both eyes, clicks twice, ignores a normal blink and an ear artifact, recenters with a
+/// head shake, scrolls with a nod, pauses, and clicks once more with a faint wink.
+/// The Blood engine must produce the same frames.
+namespace muse_pointer
+
+priv const FIXTURE: str = "tests/fixtures/session.json"
+
+priv fn close(got: f64, want: f64, tolerance: f64) -> bool { std.f64.abs(got - want) <= tolerance }
+
+/// The difference between a frame's point and the fixture's `[x, y]` or `null`, or "".
+priv fn point_mismatch(name: str, got: Option<Point>, want: std.json.Cursor) -> str fails { std.json.Bad } {
+    if want.kind()? == std.json.Kind.Null {
+        return match got {
+            .Some(p) => "$name (${p.x}, ${p.y}) != null"
+            .None => ""
+        }
+    }
+    let x = want.index(0)?.as_f64()?
+    let y = want.index(1)?.as_f64()?
+    match got {
+        .Some(p) => if close(p.x, x, 1e-6) && close(p.y, y, 1e-6) { "" } else { "$name (${p.x}, ${p.y}) != ($x, $y)" }
+        .None => "$name null != ($x, $y)"
+    }
+}
+
+/// How `frame` differs from the fixture's expected frame, or "" when they match.
+priv fn frame_mismatch(frame: Frame, want: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = ""
+    let status = want.field("status")?.as_str()?
+    if frame.status != status { out.push(" status \"${frame.status}\" != \"$status\"") }
+    let count = want.field("count")?.as_u64()?
+    if frame.count != count { out.push(" count ${frame.count} != $count") }
+    let paused = want.field("paused")?.as_bool()?
+    if frame.paused != paused { out.push(" paused ${frame.paused} != $paused") }
+    out.push(point_mismatch(" xy", frame.xy, want.field("xy")?)?)
+    out.push(point_mismatch(" ring", frame.ring, want.field("ring")?)?)
+    let scroll = want.field("scroll")?
+    if scroll.kind()? == std.json.Kind.Null {
+        if frame.scroll is .Some(s) { out.push(" scroll $s != null") }
+    } else {
+        let s = scroll.as_f64()?
+        let got = frame.scroll ?? std.f64.NAN
+        if !close(got, s, 1e-6 * fmax(1.0, std.f64.abs(s))) { out.push(" scroll $got != $s") }
+    }
+    out
+}
+
+/// The fixture clock: step times rounded to the microsecond, as the reference produced them.
+priv fn step_time(step: u64, tick: f64) -> f64 { std.f64.round(step.to_f64() * tick * 1e6) / 1e6 }
+
+priv fn streaming() -> MuseStream {
+    let stream = MuseStream.new()
+    stream.begin_connection()
+    stream.state = StreamState.Stream
+    stream
+}
+
+test "engine reproduces the reference frames" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read(FIXTURE)?
+        let recording = Recording.parse(data)?
+        let root = std.json.Cursor.new(data)
+        let tick = root.field("tick")?.as_f64()?
+        let expected = root.field("frames")?
+        let stream = streaming()
+        let engine = Engine.new(stream, 1440.0, 900.0, 0.0)
+        let next: u64 = 0
+        let step: u64 = 0
+        let mismatches: Vec<str> = []
+        let clicks: Vec<Point> = []
+        let scrolled = false
+        loop {
+            let .Some(want) = expected.next_elem()? else { break }
+            let t = step_time(step, tick)
+            while next < recording.packets.len() && recording.packets[next].time <= t {
+                stream.receive(recording.packets[next], recording.packets[next].time)
+                next += 1
+            }
+            if step > 0 && (t == 21.0 || t == 21.5) { engine.toggle_pause(stream, t) }
+            let frame = engine.frame(stream, t)
+            assert close(want.field("t")?.as_f64()?, t, 1e-9)
+            let diff = frame_mismatch(frame, want)?
+            if !diff.is_empty() && mismatches.len() < 20 { mismatches.push("t=$t$diff") }
+            if frame.scroll is .Some(s) { if std.f64.abs(s) > 100.0 { scrolled = true } }
+            if frame.ring is .Some(ring) { if frame.count > clicks.len() { clicks.push(ring) } }
+            step += 1
+        }
+        assert std.text.join(mismatches, "\n") == ""
+        assert step == 1300
+        // The scenario itself: a click at the left edge, one higher up, a faint wink recognized
+        // from its return pulse after recentering, and a real scroll.
+        assert clicks.len() == 3
+        assert clicks[0].x < 100.0
+        assert clicks[1].y < 200.0
+        assert close(clicks[2].x, 720.0, 1.0)
+        assert scrolled
+    }
+}
+
+priv struct Step { t: f64, frame: Frame, counter: Option<i64> }
+
+priv fn replay(packets: [Packet]) -> Vec<Step> {
+    let stream = streaming()
+    let engine = Engine.new(stream, 1440.0, 900.0, 0.0)
+    let next: u64 = 0
+    let out: Vec<Step> = []
+    for step in 0..1300 {
+        let t = step_time(step, 0.02)
+        while next < packets.len() && packets[next].time <= t {
+            stream.receive(packets[next], packets[next].time)
+            next += 1
+        }
+        let frame = engine.frame(stream, t)
+        let n = stream.chunks.len()
+        let counter: Option<i64> = if n > 0 { .Some(stream.chunks[n - 1].counter) } else { .None }
+        out.push(Step { t, frame, counter })
+    }
+    out
+}
+
+priv fn eeg_counter(p: Packet) -> Option<i64> {
+    match p.source {
+        .Eeg(_) => .Some((p.payload[0].to_i64() << 8) | p.payload[1].to_i64())
+        _ => .None
+    }
+}
+
+/// The times the click gate let a click through before 15 s, with live input armed at 11 s, and
+/// whether live input was still on at the end.
+priv fn gated_clicks(run: [Step]) -> (Vec<f64>, bool) {
+    let gate = ClickGate.new()
+    let screen = Bounds { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+    let times: Vec<f64> = []
+    for step in run {
+        if step.t >= 15.0 { break }
+        if step.t == 11.0 { gate.arm(step.t, step.frame.count) }
+        if gate.accept(step.frame, step.t, screen) is .Some { times.push(step.t) }
+    }
+    (times, gate.live())
+}
+
+priv fn near(times: [f64], t: f64) -> u64 {
+    let n: u64 = 0
+    for x in times { if std.f64.abs(x - t) < 0.2 { n += 1 } }
+    n
+}
+
+test "a lost packet right after a wink cancels its click and switches live input off" {
+    provide { std.sys.SystemFs } {
+        let recording = Recording.parse(std.sys.Fs.read(FIXTURE)?)?
+        let baseline = replay(recording.packets)
+        let ring: u64 = baseline.len()
+        for i in 0..baseline.len() {
+            if ring == baseline.len() && baseline[i].frame.ring is .Some { ring = i }
+        }
+        assert ring < baseline.len()
+        let t = baseline[ring].t
+        // Drop the next EEG packet and deliver the one after it in the same Bluetooth burst,
+        // so the engine sees the gap in the frame right after it detected the wink.
+        let lost = ((baseline[ring].counter ?? 0) + 1) % 65536
+        let packets: Vec<Packet> = []
+        for p in recording.packets {
+            let c = eeg_counter(p)
+            if c == .Some(lost) { continue }
+            let time = if c == .Some((lost + 1) % 65536) { t + 0.01 } else { p.time }
+            packets.push(Packet { time, source: p.source, payload: p.payload.clone() })
+        }
+        assert packets.len() == recording.packets.len() - 4
+        packets.sort_by { a, b => if a.time < b.time { Ordering.Less } else if b.time < a.time { Ordering.Greater } else { Ordering.Equal } }
+
+        let (before, live_before) = gated_clicks(baseline)
+        assert near(before, t) == 1
+        assert live_before
+        let (after, live_after) = gated_clicks(replay(packets))
+        assert near(after, t) == 0
+        // The lost packet switches live input off; the second wink at 14 s must not click.
+        assert !live_after
+        assert after.is_empty()
+    }
+}

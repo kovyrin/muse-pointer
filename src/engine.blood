@@ -1,0 +1,572 @@
+/// The pointer engine: head motion moves the pointer, a wink with the click eye clicks and a wink
+/// with the other eye switches scroll mode. All times are seconds on one monotonic clock.
+namespace muse_pointer
+
+@derive(Copy)
+pub struct Point { pub x: f64, pub y: f64 }
+
+/// What the overlay shows and what the click gate checks, produced about 50 times a second.
+pub struct Frame {
+    pub status: str
+    pub count: u64
+    pub paused: bool
+    pub xy: Option<Point>
+    /// The click position, for 0.65 s after a wink.
+    pub ring: Option<Point>
+    pub age: Option<f64>
+    pub onset_age: Option<f64>
+    /// Vertical scroll speed in pixels per second, in scroll mode.
+    pub scroll: Option<f64>
+    pub sent: f64
+}
+
+pub fn Frame.new(count: u64, paused: bool, sent: f64) -> Frame {
+    Frame { status: "", count, paused, xy: .None, ring: .None, age: .None, onset_age: .None, scroll: .None, sent }
+}
+
+pub fn vertical_speed(pitch: f64) -> f64 {
+    // Keep a quiet interval of 1.5 degrees on each side of the initial angle.
+    let distance = fmax(0.0, std.f64.abs(pitch) - 1.5)
+    std.f64.copysign(fmin(1050.0, 85.0 * distance + 12.0 * distance * distance), pitch)
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Quiet, Blink, Play }
+
+priv struct Feedback { text: str, time: f64, onset: f64, x: f64, y: f64 }
+
+priv fn feedback(text: str, time: f64) -> Feedback { Feedback { text: text.clone(), time, onset: 0.0, x: 0.0, y: 0.0 } }
+
+pub struct Engine {
+    priv w: f64
+    priv h: f64
+    priv sensitivity: f64
+    priv phase: Phase
+    priv wink: Wink
+    priv other: Wink
+    priv click_only: bool
+    priv pointer: Option<Pointer>
+    priv centering: CenterGesture
+    priv history: Vec<Track>
+    priv angles: Vec<Track>
+    priv xy: Point
+    priv path_px: f64
+    priv clicks: u64
+    priv feedback: Option<Feedback>
+    priv prompt: str
+    priv pending_gesture: str
+    priv since: f64
+    priv block: f64
+    priv shown: f64
+    priv counter: Option<i64>
+    priv gyro: Option<i64>
+    priv total: u64
+    priv warning: str
+    priv scroll_at: Option<Point>
+    priv neutral: f64
+    priv scroll_start: f64
+    /// Set when an EEG packet goes missing, so the next frame drops the pointer for one frame.
+    priv dropout: bool
+    pub paused: bool
+    priv connection: u64
+}
+
+pub fn Engine.new(stream: MuseStream, width: f64, height: f64, now: f64) -> Engine {
+    let e = Engine {
+        w: width,
+        h: height,
+        sensitivity: 1.0,
+        phase: Phase.Quiet,
+        wink: Wink.new(),
+        other: Wink.new(),
+        click_only: false,
+        pointer: .None,
+        centering: CenterGesture.new(),
+        history: [],
+        angles: [],
+        xy: Point { x: width / 2.0, y: height / 2.0 },
+        path_px: 0.0,
+        clicks: 0,
+        feedback: .None,
+        prompt: "",
+        pending_gesture: "",
+        since: 0.0,
+        block: 0.0,
+        shown: 0.0,
+        counter: .None,
+        gyro: .None,
+        total: 0,
+        warning: "",
+        scroll_at: .None,
+        neutral: 0.0,
+        scroll_start: 0.0,
+        dropout: false,
+        paused: false,
+        connection: stream.connection_attempts,
+    }
+    e.calibrate(stream, now)
+    e
+}
+
+// Commands
+
+pub fn Engine.toggle_pause(mut e: Engine, stream: MuseStream, now: f64) {
+    e.paused = !e.paused
+    e.feedback = .None
+    e.reset(stream, now)
+    if !e.paused { e.phase = Phase.Quiet }
+}
+
+pub fn Engine.calibrate(mut e: Engine, stream: MuseStream, now: f64) {
+    e.paused = false
+    e.other = Wink.new()
+    e.click_only = false
+    e.phase = Phase.Quiet
+    e.wink = Wink.new()
+    e.feedback = .None
+    e.xy = Point { x: e.w / 2.0, y: e.h / 2.0 }
+    e.reset(stream, now)
+}
+
+/// Skip the scroll eye. Only the click eye is used.
+pub fn Engine.use_clicks_only(mut e: Engine, stream: MuseStream, now: f64) {
+    e.click_only = true
+    if e.phase == Phase.Blink && e.wink.reference is .Some { e.field(stream, now) }
+    e.scroll_at = .None
+}
+
+pub fn Engine.resize(mut e: Engine, stream: MuseStream, width: f64, height: f64, now: f64) {
+    e.w = width
+    e.h = height
+    e.phase = Phase.Quiet
+    e.reset(stream, now)
+}
+
+// Frame
+
+pub fn Engine.frame(mut e: Engine, stream: MuseStream, now: f64) -> Frame {
+    let frame = Frame.new(e.clicks, e.paused, now)
+    if e.paused {
+        frame.status = "Paused"
+        return frame
+    }
+    if e.connection != stream.connection_attempts {
+        e.connection = stream.connection_attempts
+        e.calibrate(stream, now)
+    }
+    let problem = issue(stream, now)
+    e.update(stream, problem, now)
+    if !problem.is_empty() {
+        frame.status = problem
+        return frame
+    }
+    if e.dropout {
+        // One frame without a position: the click gate switches live input off.
+        e.dropout = false
+        return frame
+    }
+    if e.phase == Phase.Quiet {
+        frame.status = "Face the center. Keep still."
+        return frame
+    }
+    if e.phase == Phase.Blink {
+        if e.wink.reference is .Some && (e.other.reference is .Some || e.click_only) {
+            // Keep the two examples after a pause. Only the center changes.
+            e.field(stream, now)
+        } else if now < fmax(fmax(e.block, e.wink.ready_at), e.other.ready_at) {
+            frame.status = "Keep still."
+            return frame
+        } else if e.wink.reference is .Some {
+            frame.status = if e.other.examples.is_empty() { "Wink with the other eye." } else { "Use the scroll eye again." }
+            return frame
+        } else {
+            frame.status = if e.wink.examples.is_empty() { "Wink once for clicks." } else { "Use the click eye again." }
+            return frame
+        }
+    }
+    let pitch = match e.pointer {
+        .Some(p) => p.y
+        .None => 0.0
+    }
+    push_track(mut e.angles, Track { time: now, x: 0.0, y: pitch, path: 0.0 }, 120)
+    frame.status = e.prompt.clone()
+    if e.scroll_at is .Some(at) {
+        if e.prompt.is_empty() {
+            frame.xy = .Some(at)
+            frame.scroll = .Some(if now >= e.scroll_start { vertical_speed(pitch - e.neutral) } else { 0.0 })
+            return frame
+        }
+    }
+    if e.feedback is .Some(f) {
+        if now - f.time < 0.65 && e.prompt.is_empty() {
+            if f.text == "Wink" {
+                frame.ring = .Some(Point { x: f.x, y: f.y })
+                frame.age = .Some(now - f.time)
+                frame.onset_age = .Some(now - f.onset)
+            } else {
+                frame.status = f.text.clone()
+            }
+        }
+    }
+    frame.xy = .Some(e.xy)
+    frame
+}
+
+// Signal checks
+
+priv fn issue(stream: MuseStream, now: f64) -> str {
+    if stream.state != StreamState.Stream || now - stream.last_arrival >= 0.6 {
+        return if stream.error.is_empty() { "Wait for the Muse signal." } else { "Muse offline. Reconnecting…" }
+    }
+    if stream.chunks.is_empty() { return "Wait for samples." }
+    let samples = recent_samples(stream.chunks, 24, 256)
+    if samples.len() < 256 { return "Check the signal…" }
+    let failed: Vec<str> = []
+    for c in 0..4 {
+        let values: Vec<f64> = []
+        let bad = false
+        for s in samples {
+            let v = s.at(c)
+            if !std.f64.is_finite(v) || std.f64.abs(v) >= 990.0 { bad = true }
+            values.push(v)
+        }
+        if bad || stddev(values) < 0.1 { failed.push(channel_name(c)) }
+    }
+    if !failed.is_empty() {
+        return "Check the signal at ${std.text.join(failed, ", ")}."
+    }
+    for packets in [stream.accelerometer.view_of(), stream.gyroscope.view_of()] {
+        let n = packets.len()
+        if n == 0 || now - packets[n - 1].arrival > 0.35 { return "Wait for both motion sensors." }
+    }
+    let forehead = recent_samples(stream.chunks, 64, 764)
+    if forehead.len() < 764 { return "Wait for three seconds of forehead signals." }
+    for s in forehead {
+        if !std.f64.is_finite(s.b) || !std.f64.is_finite(s.c) { return "Wait for three seconds of forehead signals." }
+    }
+    ""
+}
+
+/// The last `limit` samples of the last `chunks` chunks.
+priv fn recent_samples(list: [Chunk], chunks: u64, limit: u64) -> Vec<V4> {
+    let from = if list.len() > chunks { list.len() - chunks } else { 0 }
+    let all: Vec<V4> = []
+    for i in from..list.len() {
+        for s in list[i].samples { all.push(s) }
+    }
+    if all.len() > limit { drop_front(mut all, all.len() - limit) }
+    all
+}
+
+// Tracking
+
+priv fn Engine.reset(mut e: Engine, stream: MuseStream, now: f64) {
+    e.centering = CenterGesture.new()
+    e.prompt = ""
+    e.pending_gesture = ""
+    e.wink.reset()
+    e.since = now
+    e.block = now + 0.6
+    e.counter = .None
+    e.gyro = .None
+    e.total = stream.total_samples
+    e.history.clear()
+    e.wink.block = e.block
+    e.other.reset()
+    e.other.block = e.block
+    e.angles.clear()
+    e.scroll_at = .None
+}
+
+priv fn Engine.field(mut e: Engine, stream: MuseStream, now: f64) {
+    e.reset(stream, now)
+    if !e.click_only && e.other.reference is .None {
+        e.phase = Phase.Blink
+        e.block = now + 1.0
+        e.other.block = e.block
+        return
+    }
+    e.phase = Phase.Play
+    e.shown = now
+    e.feedback = .None
+}
+
+/// The rows of the last 18 motion packets.
+priv fn motion_rows(packets: [MotionPacket]) -> Vec<V3> {
+    let from = if packets.len() > 18 { packets.len() - 18 } else { 0 }
+    let rows: Vec<V3> = []
+    for i in from..packets.len() {
+        for r in packets[i].rows { rows.push(r) }
+    }
+    rows
+}
+
+priv fn Engine.center(mut e: Engine, stream: MuseStream, now: f64) fails { PointerError } {
+    let acc = motion_rows(stream.accelerometer)
+    let gyr = motion_rows(stream.gyroscope)
+    if acc.len() < 48 || gyr.len() < 48 { fail PointerError { message: "Wait for both motion sensors." } }
+    e.pointer = .Some(Pointer.start(acc, gyr)?)
+    e.xy = Point { x: e.w / 2.0, y: e.h / 2.0 }
+    e.reset(stream, now)
+    e.gyro = .Some(stream.gyroscope[stream.gyroscope.len() - 1].counter)
+}
+
+/// Integrates new gyroscope packets. Fails on a gap in the packet counters.
+priv fn Engine.motion(mut e: Engine, stream: MuseStream) -> bool {
+    let packets = stream.gyroscope.view_of()
+    if e.pointer is .None || packets.is_empty() { return true }
+    let newest = packets[packets.len() - 1].counter
+    if e.gyro is .None { e.gyro = .Some(newest) }
+    let current = e.gyro ?? newest
+    if current == newest { return true }
+    // Taken out while it moves and put back below; nothing returns in between.
+    let .Some(pointer) = std.mem.replace(mut e.pointer, .None) else { return true }
+    let acc_rows = motion_rows(stream.accelerometer)
+    let from = if acc_rows.len() > 6 { acc_rows.len() - 6 } else { 0 }
+    let gravity = sum3(acc_rows.view_of()[from..acc_rows.len()]).over((acc_rows.len() - from).to_f64())
+    let start: u64 = 0
+    for i in 0..packets.len() {
+        if packets[i].counter == current {
+            start = i + 1
+            break
+        }
+    }
+    let ok = for i in start..packets.len() {
+        let packet = packets[i]
+        if modulo(packet.counter - (e.gyro ?? 0), 65536) != 1 { break false }
+        e.gyro = .Some(packet.counter)
+        let (dx, dy) = pointer.move_by(gravity, packet.rows)
+        if e.phase == Phase.Play {
+            for j in 0..packet.rows.len() {
+                let rate = packet.rows[j].sub(pointer.bias)
+                let action = e.centering.update(packet.arrival + (j.to_f64() - 2.0) / MOTION_RATE, rate.dot(pointer.up), rate.norm() < 4.0)
+                if !action.is_empty() { e.pending_gesture = action }
+            }
+        }
+        e.xy = Point {
+            x: fmax(0.0, fmin(e.w, e.w * (0.5 - dx / 31.0))),
+            y: fmax(0.0, fmin(e.h, e.h * (0.5 - dy / 20.0))),
+        }
+    } else {
+        true
+    }
+    e.pointer = .Some(move pointer)
+    ok
+}
+
+/// The "no" shake sets the horizontal center. Pointer input pauses during the gesture.
+priv fn Engine.hands_free(mut e: Engine, stream: MuseStream, now: f64, previous: Point) -> bool {
+    e.prompt = e.pending_gesture.clone()
+    if e.prompt.is_empty() { return false }
+    e.xy = previous
+    e.total = stream.total_samples
+    if e.prompt == "Center" || e.prompt == "Cancel" {
+        if e.prompt == "Center" {
+            if e.pointer is .Some {
+                if std.mem.replace(mut e.pointer, .None) is .Some(p) { e.pointer = .Some(Pointer { yaw: 0.0, x: 0.0, ..p }) }
+                e.xy = Point { x: e.w / 2.0, y: e.xy.y }
+                e.feedback = .Some(feedback("Horizontal center set", now))
+            }
+        }
+        e.reset(stream, now)
+    }
+    true
+}
+
+priv fn Engine.update(mut e: Engine, stream: MuseStream, problem: str, now: f64) {
+    if problem != e.warning {
+        e.feedback = .None
+        e.warning = problem.clone()
+        e.reset(stream, now)
+    }
+    if !problem.is_empty() { return }
+    if e.phase == Phase.Quiet {
+        if now - e.since < 2.0 { return }
+        let failed = try { e.center(stream, now)? } catch {
+            PointerError { message } => {
+                e.feedback = .Some(feedback(message, now))
+                return
+            }
+        }
+        let _ = failed
+        e.phase = Phase.Blink
+        return
+    }
+    let previous = e.xy
+    if !e.motion(stream) {
+        e.calibrate(stream, now)
+        return
+    }
+    if e.hands_free(stream, now, previous) { return }
+    let count = if stream.total_samples > e.total { stream.total_samples - e.total } else { 0 }
+    e.total = stream.total_samples
+    let n = stream.chunks.len()
+    let take = if count > 0 { std.num.min((count + 11) / 12, n) } else { 0 }
+    for ci in (n - take)..n {
+        let chunk = stream.chunks.view_of()[ci]
+        if e.counter is .Some(counter) {
+            if modulo(chunk.counter - counter, 65536) != 1 {
+                // A wink just before a lost packet must not click after it, and live input stops.
+                e.feedback = .None
+                e.dropout = true
+                e.reset(stream, now)
+                return
+            }
+        }
+        e.counter = .Some(chunk.counter)
+        for i in 0..chunk.samples.len() {
+            e.wink_sample(chunk.arrival - (11.0 - i.to_f64()) / 256.0, chunk.samples[i], now)
+        }
+    }
+    let hn = e.history.len()
+    if hn > 0 {
+        let last = e.history[hn - 1]
+        e.path_px += std.f64.hypot(e.xy.x - last.x, e.xy.y - last.y)
+    }
+    push_track(mut e.history, Track { time: now, x: e.xy.x, y: e.xy.y, path: e.path_px }, 120)
+}
+
+// Winks
+
+priv fn Engine.wink_sample(mut e: Engine, stamp: f64, sample: V4, now: f64) {
+    if e.click_only || e.wink.reference is .None {
+        if e.wink.feed(stamp, sample, e.sensitivity) is .Some(event) { e.wink_event(event, now) }
+        return
+    }
+    let click_x = match e.wink.reference {
+        .Some(r) => r.direction.x
+        .None => 0.0
+    }
+    if e.phase == Phase.Blink {
+        if e.other.feed(stamp, sample, e.sensitivity) is .Some(event) {
+            // Require the opposite sign before the second eye can control the mode.
+            if event.reason.is_empty() && event.direction.x * click_x < 0.0 {
+                e.other.learn(event)
+                if e.other.reference is .Some { e.field_now(now) }
+            }
+        }
+        return
+    }
+    let click = e.wink.feed(stamp, sample, e.sensitivity)
+    let toggle = e.other.feed(stamp, sample, e.sensitivity)
+    if click is .Some(c) { if !c.reason.is_empty() { click = .None } }
+    if toggle is .Some(t) { if !t.reason.is_empty() { toggle = .None } }
+    if click is .None && toggle is .None { return }
+    // Both eyes share one pause. A return pulse cannot issue another command.
+    e.wink.start = .None
+    e.wink.block = stamp + 0.85
+    e.other.start = .None
+    e.other.block = stamp + 0.85
+    if click is .Some(c) {
+        if toggle is .Some(t) {
+            // Prefer the earlier pulse if a detector also found its return.
+            if c.return_onset is .Some {
+                toggle = .None
+            } else if t.return_onset is .Some {
+                click = .None
+            } else {
+                return
+            }
+        }
+    }
+    if toggle is .Some(t) {
+        e.toggle_scroll(t.onset, now)
+    } else if e.scroll_at is .None {
+        if click is .Some(c) { e.wink_event(c, now) }
+    }
+}
+
+/// `field` during sample processing, where the stream is not at hand: it only needs the sample total.
+priv fn Engine.field_now(mut e: Engine, now: f64) {
+    let total = e.total
+    e.reset_keep_total(now)
+    e.total = total
+    if !e.click_only && e.other.reference is .None {
+        e.phase = Phase.Blink
+        e.block = now + 1.0
+        e.other.block = e.block
+        return
+    }
+    e.phase = Phase.Play
+    e.shown = now
+    e.feedback = .None
+}
+
+priv fn Engine.reset_keep_total(mut e: Engine, now: f64) {
+    e.centering = CenterGesture.new()
+    e.prompt = ""
+    e.pending_gesture = ""
+    e.wink.reset()
+    e.since = now
+    e.block = now + 0.6
+    e.counter = .None
+    e.gyro = .None
+    e.history.clear()
+    e.wink.block = e.block
+    e.other.reset()
+    e.other.block = e.block
+    e.angles.clear()
+    e.scroll_at = .None
+}
+
+priv fn Engine.wink_event(mut e: Engine, event: WinkEvent, now: f64) {
+    let training = e.phase == Phase.Blink
+    let position = anchor(e.history, event.onset)
+    let reason = event.reason.clone()
+    if !training && reason.is_empty() {
+        match position {
+            .None => reason = "No recent position"
+            .Some(p) => {
+                if event.onset < e.shown {
+                    reason = "No recent position"
+                } else if p.rms > 15.0 {
+                    reason = "Hold the pointer still"
+                }
+            }
+        }
+    }
+    if !reason.is_empty() {
+        if reason == "Hold the pointer still" { e.feedback = .Some(feedback(reason, now)) }
+        return
+    }
+    if training {
+        e.wink.learn(event)
+        if e.wink.reference is .Some { e.field_now(now) }
+        return
+    }
+    e.clicks += 1
+    let p = position ?? Position { x: 0.0, y: 0.0, rms: 0.0 }
+    e.feedback = .Some(Feedback { text: "Wink", time: now, onset: event.onset, x: p.x, y: p.y })
+}
+
+priv fn Engine.toggle_scroll(mut e: Engine, onset: f64, now: f64) {
+    if e.scroll_at is .None {
+        let pos = anchor(e.history, onset)
+        let tilt = anchor(e.angles, onset)
+        let .Some(p) = pos else {
+            e.feedback = .Some(feedback("Hold the pointer still", now))
+            return
+        }
+        let .Some(t) = tilt else {
+            e.feedback = .Some(feedback("Hold the pointer still", now))
+            return
+        }
+        if p.rms > 15.0 {
+            e.feedback = .Some(feedback("Hold the pointer still", now))
+            return
+        }
+        e.scroll_at = .Some(Point { x: p.x, y: p.y })
+        e.neutral = t.y
+        e.scroll_start = now + 0.35
+    } else {
+        e.scroll_at = .None
+    }
+    e.feedback = .None
+    e.history.clear()
+    e.shown = now
+}
+
+priv fn push_track(mut list: Vec<Track>, row: Track, limit: u64) {
+    list.push(row)
+    if list.len() > limit { drop_front(mut list, list.len() - limit) }
+}
